@@ -14,6 +14,10 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 
+from covariance_engine.utils.matrix_utils import (
+    winsorize_by_std,
+)
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -915,8 +919,174 @@ def _compute_liquidity_series(turn: np.ndarray, dates: list[str]) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Orchestrator (partial -- completed in Task 5)
+# Industry exposures
 # ---------------------------------------------------------------------------
+
+
+def compute_industry_exposures(
+    price_df: pl.DataFrame,
+    industry_df: pl.DataFrame,
+) -> pl.DataFrame:
+    """Create Shenwan industry dummy variables.
+
+    Each stock is assigned to exactly one industry (single-industry allocation
+    per CNE5).  The industry identifier is taken from the ``industry`` column
+    of *industry_df*.  All unique industries present in *industry_df* produce
+    a column, even if no stock in *price_df* belongs to that industry.
+
+    Parameters
+    ----------
+    price_df : pl.DataFrame
+        Daily price data; used solely to discover the current stock universe
+        (latest date).  Must contain ``code`` and ``date``.
+    industry_df : pl.DataFrame
+        Industry classification.  Must contain ``code`` and ``industry``.
+
+    Returns
+    -------
+    pl.DataFrame
+        Columns: ``code``, ``Industry_<name1>``, ``Industry_<name2>``, ...
+    """
+    latest_date = price_df["date"].max()
+    latest_stocks = (
+        price_df.filter(pl.col("date") == latest_date)
+        .select("code")
+        .unique()
+    )
+
+    stock_industry = latest_stocks.join(
+        industry_df.select(["code", "industry"]),
+        on="code",
+        how="left",
+    )
+
+    # All unique industries present in the classification data
+    industry_names = sorted(
+        industry_df["industry"].drop_nulls().unique().to_list()
+    )
+
+    result = stock_industry.select("code", "industry")
+    for name in industry_names:
+        result = result.with_columns(
+            pl.when(pl.col("industry") == name)
+            .then(pl.lit(1.0))
+            .otherwise(pl.lit(0.0))
+            .alias(f"Industry_{name}")
+        )
+
+    return result.drop("industry")
+
+
+# ---------------------------------------------------------------------------
+# Orthogonalization helper
+# ---------------------------------------------------------------------------
+
+
+def orthogonalize(
+    target: np.ndarray,
+    references: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Orthogonalize *target* against *references* using WLS regression.
+
+    Returns the residuals of the weighted least-squares regression of
+    *target* on *references* (with intercept).  After orthogonalization,
+    regressing the result on *references* yields near-zero coefficients.
+
+    Parameters
+    ----------
+    target : np.ndarray
+        (N,) factor vector to orthogonalize.
+    references : np.ndarray
+        (N, K) array of reference factors to regress against.
+    weights : np.ndarray
+        (N,) positive regression weights (e.g. sqrt(market cap)).
+
+    Returns
+    -------
+    np.ndarray
+        (N,) residual vector; NaN where data are insufficient.
+    """
+    target = np.asarray(target, dtype=np.float64)
+    references = np.asarray(references, dtype=np.float64)
+    weights = np.asarray(weights, dtype=np.float64)
+
+    if references.ndim == 1:
+        references = references.reshape(-1, 1)
+
+    # Identify valid observations
+    valid = (
+        ~np.isnan(target)
+        & ~np.any(np.isnan(references), axis=1)
+        & (weights > 0)
+        & np.isfinite(weights)
+    )
+
+    N = len(target)
+    residual = np.full(N, np.nan)
+    n_valid = valid.sum()
+    n_params = references.shape[1] + 1  # +1 for the intercept
+
+    if n_valid < n_params + 1:
+        return residual
+
+    y = target[valid]
+    X = np.column_stack([np.ones(n_valid), references[valid]])
+    w = weights[valid]
+
+    # WLS via sqrt-weight transform: (sqrt(W) @ X) @ beta = sqrt(W) @ y
+    sqrt_w = np.sqrt(w)
+    X_w = X * sqrt_w[:, None]
+    y_w = y * sqrt_w
+
+    try:
+        beta, *_ = np.linalg.lstsq(X_w, y_w, rcond=None)
+        residual[valid] = y - X @ beta
+    except np.linalg.LinAlgError:
+        pass
+
+    return residual
+
+
+# ---------------------------------------------------------------------------
+# Internal: compute market returns
+# ---------------------------------------------------------------------------
+
+
+def _compute_market_returns(price_df: pl.DataFrame) -> pl.DataFrame:
+    """Cap-weighted market return from *price_df*.
+
+    Returns a DataFrame with columns ``date``, ``market_return``.
+    """
+    return (
+        price_df.group_by("date")
+        .agg(
+            (pl.col("daily_return") * pl.col("总市值")).sum().alias("_ws"),
+            pl.col("总市值").sum().alias("_ms"),
+        )
+        .with_columns((pl.col("_ws") / pl.col("_ms")).alias("market_return"))
+        .select("date", "market_return")
+        .sort("date")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+
+# Order of the 10 style factors in the output matrix
+_STYLE_FACTOR_NAMES: list[str] = [
+    "SIZE",
+    "BETA",
+    "RSTR",
+    "RESVOL",
+    "NLSIZE",
+    "BTOP",
+    "EarningsYield",
+    "GROWTH",
+    "LEVERAGE",
+    "LIQUIDITY",
+]
 
 
 def compute_exposures(
@@ -924,30 +1094,198 @@ def compute_exposures(
     fundamental_df: pl.DataFrame,
     industry_df: pl.DataFrame,
     market_returns: pl.DataFrame | None = None,
+    config_path: str | None = None,
 ) -> np.ndarray:
     """Compute the full (N, 42) exposure matrix.
 
-    .. warning::
-        This function will be fully implemented in Task 5.
-        Currently it only raises NotImplementedError.
+    Pipeline
+    --------
+    1. Compute all 10 style factor descriptors.
+    2. Compute industry dummy matrix.
+    3. Add Country factor (= 1.0 for all stocks).
+    4. Merge all columns into a single (N, 42) matrix.
+    5. Cap-weighted mean = 0, equal-weighted std = 1.
+    6. Orthogonalise: ResidualVol vs Beta+Size, Liquidity vs Size,
+       NLSIZE vs Size.
+    7. Winsorize at +/- 3 sigma.
 
     Parameters
     ----------
     price_df : pl.DataFrame
-        Daily price data with ``daily_return``.
+        Daily price data with ``daily_return``, ``总市值``.
     fundamental_df : pl.DataFrame
         Fundamental data (股东权益, 净利润, etc.).
     industry_df : pl.DataFrame
-        Industry classification per stock.
+        Industry classification per stock (``code``, ``industry``).
     market_returns : pl.DataFrame or None
-        Pre-computed market returns.  If None, computed internally.
+        Pre-computed market returns.  If ``None``, computed internally.
+    config_path : str or None
+        Not yet used; reserved for YAML configuration.
 
     Returns
     -------
     np.ndarray
-        (N, 42) exposure matrix.
+        (N, 42) exposure matrix.  Column order:
+
+        ``[Country, Ind_1..Ind_31, Size, Beta, Momentum, ResVol,
+        NLSIZE, BTOP, EarnYield, Growth, Leverage, Liquidity]``.
     """
-    raise NotImplementedError(
-        "compute_exposures will be completed in Task 5"
-        " (industry + standardisation)."
+    # 1. Market returns ----------------------------------------------------
+    if market_returns is None:
+        market_returns = _compute_market_returns(price_df)
+
+    # 2. Style factors (each returns the full DataFrame with extra columns) -
+    size_plus = compute_size(price_df)
+    beta_plus = compute_beta(price_df, market_returns)
+    momentum_plus = compute_momentum(price_df, market_returns)
+    resvol_plus = compute_residual_volatility(price_df, market_returns)
+    nlsize_plus = compute_nonlinear_size(price_df)
+    btop_plus = compute_book_to_price(price_df, fundamental_df)
+    ey_plus = compute_earnings_yield(price_df, fundamental_df)
+
+    # Growth requires multi-year fundamental data (year, 营收, 净利润 columns).
+    # If the provided fundamental_df does not have these, produce NaN growth.
+    _GROWTH_COLS = {"year", "营收", "净利润"}
+    if _GROWTH_COLS.issubset(set(fundamental_df.columns)):
+        growth_plus = compute_growth(fundamental_df)
+    else:
+        codes_at_latest = (
+            price_df.filter(pl.col("date") == price_df["date"].max())
+            .select("code").unique()
+        )
+        growth_plus = codes_at_latest.with_columns(
+            pl.lit(np.float64(np.nan)).alias("GROWTH")
+        )
+
+    leverage_plus = compute_leverage(price_df, fundamental_df)
+    liq_plus = compute_liquidity(price_df)
+
+    # 3. Latest date -------------------------------------------------------
+    latest_date = price_df["date"].max()
+
+    # 4. Build the merged per-stock factor DataFrame -----------------------
+    base = (
+        price_df.filter(pl.col("date") == latest_date)
+        .select("code", "总市值")
+        .unique(subset=["code"])
     )
+
+    def _latest_of(df: pl.DataFrame, col: str) -> pl.DataFrame:
+        """Helper: filter *df* to latest date, keep code + *col*."""
+        return (
+            df.filter(pl.col("date") == latest_date)
+            .select("code", col)
+            .unique(subset=["code"])
+        )
+
+    merged = base
+
+    merged = merged.join(_latest_of(size_plus, "SIZE"), on="code", how="left")
+    merged = merged.join(_latest_of(beta_plus, "BETA"), on="code", how="left")
+    merged = merged.join(_latest_of(momentum_plus, "RSTR"), on="code", how="left")
+    merged = merged.join(_latest_of(resvol_plus, "RESVOL"), on="code", how="left")
+    merged = merged.join(_latest_of(nlsize_plus, "NLSIZE"), on="code", how="left")
+    merged = merged.join(_latest_of(btop_plus, "BTOP"), on="code", how="left")
+    merged = merged.join(
+        _latest_of(ey_plus, "EarningsYield"), on="code", how="left"
+    )
+    merged = merged.join(
+        growth_plus.select(["code", "GROWTH"]), on="code", how="left"
+    )
+    merged = merged.join(_latest_of(leverage_plus, "LEVERAGE"), on="code", how="left")
+    merged = merged.join(_latest_of(liq_plus, "LIQUIDITY"), on="code", how="left")
+
+    # Industry exposures
+    ind_exp = compute_industry_exposures(price_df, industry_df)
+    merged = merged.join(ind_exp, on="code", how="left")
+
+    # 5. Assemble the raw (N, 42) matrix ----------------------------------
+    N = len(merged)
+    industry_cols = sorted(
+        [c for c in merged.columns if c.startswith("Industry_")]
+    )
+    n_ind = len(industry_cols)
+
+    # Country (col 0)
+    X_parts = [np.ones((N, 1), dtype=np.float64)]
+
+    # Industry columns (cols 1..n_ind)
+    for col in industry_cols:
+        X_parts.append(
+            merged[col].to_numpy().reshape(-1, 1)
+        )
+
+    # Style factors (cols n_ind+1 .. n_ind+10)
+    for col in _STYLE_FACTOR_NAMES:
+        X_parts.append(
+            merged[col].to_numpy().reshape(-1, 1)
+        )
+
+    X_raw = np.column_stack(X_parts)  # (N, 42)
+
+    # 6. Weights = sqrt(market cap) for regression weighting ---------------
+    mcap = merged["总市值"].to_numpy()
+    weights = np.sqrt(np.maximum(mcap, 0.0))
+    weights[~np.isfinite(weights)] = 0.0
+
+    # 7. Standardise: cap-weighted mean = 0, equal-weighted std = 1 --------
+    K = X_raw.shape[1]
+    w_sum = np.nansum(weights)
+    X_std = np.empty_like(X_raw)
+    for k in range(K):
+        col = X_raw[:, k]
+        w_mean = np.nansum(weights * col) / w_sum if w_sum > 0 else 0.0
+        centered = col - w_mean
+        ew_std = np.nanstd(centered)
+        if ew_std > 1e-12:
+            X_std[:, k] = centered / ew_std
+        else:
+            X_std[:, k] = np.zeros_like(centered)
+
+    # 8. Orthogonalise -----------------------------------------------------
+    # Column indices:
+    #   0            = Country
+    #   1..n_ind     = Industries
+    #   n_ind+1      = SIZE
+    #   n_ind+2      = BETA
+    #   n_ind+3      = RSTR (Momentum)
+    #   n_ind+4      = RESVOL
+    #   n_ind+5      = NLSIZE
+    #   n_ind+6      = BTOP
+    #   n_ind+7      = EarningsYield
+    #   n_ind+8      = GROWTH
+    #   n_ind+9      = LEVERAGE
+    #   n_ind+10     = LIQUIDITY
+
+    idx_size = n_ind + 1
+    idx_beta = n_ind + 2
+    idx_resvol = n_ind + 4
+    idx_nlsize = n_ind + 5
+    idx_liquidity = n_ind + 10
+
+    # ResidualVolatility orthogonal to Beta + Size
+    X_std[:, idx_resvol] = orthogonalize(
+        X_std[:, idx_resvol],
+        X_std[:, [idx_beta, idx_size]],
+        weights,
+    )
+
+    # NonLinearSize orthogonal to Size
+    X_std[:, idx_nlsize] = orthogonalize(
+        X_std[:, idx_nlsize],
+        X_std[:, [idx_size]],
+        weights,
+    )
+
+    # Liquidity orthogonal to Size
+    X_std[:, idx_liquidity] = orthogonalize(
+        X_std[:, idx_liquidity],
+        X_std[:, [idx_size]],
+        weights,
+    )
+
+    # 9. Winsorize +/- 3 sigma (column-wise) -------------------------------
+    for k in range(K):
+        X_std[:, k] = winsorize_by_std(X_std[:, k], n_std=3.0)
+
+    return X_std

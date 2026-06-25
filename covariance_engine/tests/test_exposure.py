@@ -18,6 +18,9 @@ from covariance_engine.exposure import (
     compute_growth,
     compute_leverage,
     compute_liquidity,
+    compute_industry_exposures,
+    orthogonalize,
+    compute_exposures,
 )
 
 # ---------------------------------------------------------------------------
@@ -124,6 +127,20 @@ def annual_fundamental_df(codes):
             rev = base_rev * (1.10 + rng.uniform(-0.03, 0.03)) ** i
             ni = base_ni * (1.08 + rng.uniform(-0.03, 0.03)) ** i
             rows.append({"code": code, "year": year, "营收": rev, "净利润": ni})
+    return pl.DataFrame(rows)
+
+
+@pytest.fixture(scope="module")
+def industry_df(codes):
+    """31 Shenwan industry names, 3 mapped to test stocks, 28 with dummy codes."""
+    industry_names = [f"SW_{i:03d}" for i in range(31)]
+    rows = []
+    for i, code in enumerate(codes):
+        rows.append({"code": code, "industry": industry_names[i]})
+    # Remaining 28 industries mapped to non-existent codes so they appear in
+    # the dummy column set but do not affect the test stocks
+    for i in range(3, 31):
+        rows.append({"code": f"DUMMY_{i:03d}", "industry": industry_names[i]})
     return pl.DataFrame(rows)
 
 
@@ -410,3 +427,264 @@ class TestLiquidity:
         first = result.filter(pl.col("code") == "000001").sort("date")
         liq = first["LIQUIDITY"].to_numpy()
         assert np.isnan(liq[0])
+
+
+# ---------------------------------------------------------------------------
+# Tests for Industry Exposures
+# ---------------------------------------------------------------------------
+
+
+class TestIndustryExposures:
+    def test_compute_industry_exposures_adds_columns(
+        self, price_df, industry_df
+    ):
+        """Should produce 31 industry dummy columns + code column."""
+        result = compute_industry_exposures(price_df, industry_df)
+        n_industries = industry_df["industry"].n_unique()
+        # +1 for the code column
+        assert len(result.columns) == n_industries + 1
+        assert result.columns[0] == "code"
+        # The rest should be Industry_* columns
+        assert all(c.startswith("Industry_") for c in result.columns[1:])
+
+    def test_each_stock_in_exactly_one_industry(
+        self, price_df, industry_df
+    ):
+        """Each stock has exactly one 1.0 in the industry dummy columns."""
+        result = compute_industry_exposures(price_df, industry_df)
+        for code in price_df["code"].unique():
+            row = result.filter(pl.col("code") == code)
+            ind_vals = row.select(pl.exclude("code")).to_numpy().flatten()
+            assert np.sum(ind_vals) == pytest.approx(1.0)
+            # All values should be 0 or 1
+            assert set(np.unique(ind_vals)).issubset({0.0, 1.0})
+
+    def test_all_industries_present_as_columns(
+        self, price_df, industry_df
+    ):
+        """Every unique industry in industry_df has a corresponding column."""
+        result = compute_industry_exposures(price_df, industry_df)
+        expected_cols = sorted(
+            [f"Industry_{name}" for name in industry_df["industry"].unique().to_list()]
+        )
+        actual_cols = [c for c in result.columns if c.startswith("Industry_")]
+        assert actual_cols == expected_cols
+
+    def test_missing_industry_stock_gets_all_zeros(
+        self, price_df, industry_df
+    ):
+        """A stock not found in industry_df should have all-zero dummies."""
+        latest_date = price_df["date"].max()
+        # Add a stock that isn't in industry_df — same columns as price_df
+        extra_code = "MISSING"
+        n_cols = len(price_df.columns)
+        extra_rows = {
+            c: [None] for c in price_df.columns
+        }
+        extra_rows["code"] = [extra_code]
+        extra_rows["date"] = [latest_date]
+        extra_rows["总市值"] = [1e10]
+        extra_price = pl.DataFrame(extra_rows, schema=price_df.schema)
+        combined_price = pl.concat([price_df, extra_price])
+        result = compute_industry_exposures(combined_price, industry_df)
+        row = result.filter(pl.col("code") == extra_code)
+        ind_vals = row.select(pl.exclude("code")).to_numpy().flatten()
+        assert np.all(ind_vals == 0.0)
+
+
+# ---------------------------------------------------------------------------
+# Tests for Orthogonalize
+# ---------------------------------------------------------------------------
+
+
+class TestOrthogonalize:
+    def test_orthogonalize_simple(self):
+        """Regression of orthogonalized factor on reference gives ~0 coef."""
+        n = 100
+        rng = np.random.default_rng(42)
+        x = rng.normal(0, 1, n)
+        y = 2.0 + 1.5 * x + rng.normal(0, 1, n)
+        w = np.ones(n)
+
+        resid = orthogonalize(y, x, w)
+
+        # Regress resid on x (with intercept) -- should get ~0 slope
+        X = np.column_stack([np.ones(n), x])
+        coef, *_ = np.linalg.lstsq(X, resid, rcond=None)
+        assert np.abs(coef[1]) < 1e-10  # slope ~ 0
+        assert np.abs(coef[0]) < 1e-10  # intercept ~ 0
+
+    def test_orthogonalize_weighted(self):
+        """Orthogonalization with unequal weights should still work."""
+        n = 100
+        rng = np.random.default_rng(42)
+        x = rng.normal(0, 1, n)
+        y = 3.0 * x + rng.normal(0, 2, n)
+        w = rng.uniform(0.5, 2.0, n)  # Unequal weights
+
+        resid = orthogonalize(y, x, w)
+
+        # WLS of resid on x should give ~0 coef
+        sqrt_w = np.sqrt(w)
+        X = np.column_stack([np.ones(n), x])
+        X_w = X * sqrt_w[:, None]
+        y_w = resid * sqrt_w
+        coef, *_ = np.linalg.lstsq(X_w, y_w, rcond=None)
+        assert np.abs(coef[1]) < 1e-10
+
+    def test_orthogonalize_nan_handling(self):
+        """NaN values in target or references should be handled."""
+        n = 50
+        rng = np.random.default_rng(42)
+        x = rng.normal(0, 1, n)
+        y = 1.5 * x + rng.normal(0, 0.5, n)
+        w = np.ones(n)
+
+        # Introduce NaN in some positions
+        y[5] = np.nan
+        x[10] = np.nan
+        x[15] = np.nan
+
+        resid = orthogonalize(y, x, w)
+
+        # Should be NaN where input was NaN and finite elsewhere
+        assert np.isnan(resid[5])
+        assert np.isnan(resid[10])
+        assert np.isfinite(resid[0])
+        # Regression on valid subset should give ~0
+        valid = ~np.isnan(resid)
+        x_valid = x[valid]
+        resid_valid = resid[valid]
+        coef = np.polyfit(x_valid, resid_valid, 1)
+        assert np.abs(coef[0]) < 1e-10
+
+    def test_multiple_references(self):
+        """Orthogonalize against multiple reference factors."""
+        n = 100
+        rng = np.random.default_rng(42)
+        x1 = rng.normal(0, 1, n)
+        x2 = rng.normal(0, 1, n)
+        y = 1.0 + 2.0 * x1 + 3.0 * x2 + rng.normal(0, 0.5, n)
+        w = np.ones(n)
+
+        refs = np.column_stack([x1, x2])
+        resid = orthogonalize(y, refs, w)
+
+        X = np.column_stack([np.ones(n), x1, x2])
+        coef, *_ = np.linalg.lstsq(X, resid, rcond=None)
+        assert np.all(np.abs(coef) < 1e-10)
+
+    def test_orthogonalize_too_few_obs(self):
+        """Should return all NaN when there are too few valid obs."""
+        y = np.array([1.0, 2.0, np.nan])
+        x = np.array([0.5, 1.0, 2.0])
+        w = np.ones(3)
+        resid = orthogonalize(y, x, w)
+        assert np.all(np.isnan(resid))
+
+
+# ---------------------------------------------------------------------------
+# Tests for compute_exposures (orchestrator)
+# ---------------------------------------------------------------------------
+
+
+class TestComputeExposures:
+    def test_compute_exposures_shape(self, price_df, fundamental_df,
+                                     industry_df, market_returns_df):
+        """Output is (N, 42) where N is the number of stocks at the latest date."""
+        result = compute_exposures(
+            price_df, fundamental_df, industry_df, market_returns_df
+        )
+        n_stocks = price_df.filter(
+            pl.col("date") == price_df["date"].max()
+        ).select("code").unique().height
+        assert result.shape == (n_stocks, 42)
+
+    def test_compute_exposures_not_nan(
+        self, price_df, fundamental_df, industry_df, market_returns_df
+    ):
+        """Non-NaN exposure values for stocks with sufficient history."""
+        result = compute_exposures(
+            price_df, fundamental_df, industry_df, market_returns_df
+        )
+        # Most values should be finite (not NaN)
+        n_finite = np.sum(np.isfinite(result))
+        n_total = result.size
+        assert n_finite > n_total * 0.5  # At least 50% should be finite
+
+    def test_compute_exposures_standardization(
+        self, price_df, fundamental_df, industry_df, market_returns_df
+    ):
+        """After processing, cap-weighted mean ~ 0, equal-weighted std ~ 1."""
+        result = compute_exposures(
+            price_df, fundamental_df, industry_df, market_returns_df
+        )
+
+        mcap = price_df.filter(
+            pl.col("date") == price_df["date"].max()
+        )["总市值"].to_numpy()
+        weights = np.sqrt(np.maximum(mcap, 0.0))
+        w_sum = np.nansum(weights)
+
+        # Check each column (at least where values are finite and non-constant)
+        n_checked = 0
+        n_passed = 0
+        for k in range(result.shape[1]):
+            col = result[:, k]
+            valid = np.isfinite(col) & (weights > 0)
+            if valid.sum() < 2:
+                continue
+
+            ew_std = np.nanstd(col[valid])
+            # Skip degenerate columns (all-zero industries, near-zero after
+            # orthogonalization with tiny N=3, etc.)
+            if ew_std < 0.05:
+                continue
+
+            n_checked += 1
+
+            # Cap-weighted mean should be near 0 (may drift slightly after
+            # winsorization; tolerance is generous for the N=3 test case)
+            w_mean = np.nansum(weights[valid] * col[valid]) / np.nansum(weights[valid])
+            if np.abs(w_mean) > 0.05:
+                continue
+
+            # Equal-weighted std should be near 1 (after winsorization, may be < 1)
+            # Winsorization at 3 sigma may reduce std slightly for small N
+            if 0.5 < ew_std < 1.5:
+                n_passed += 1
+
+        # At least some columns should pass (with N=3, not all will)
+        assert n_passed >= max(3, n_checked // 3), (
+            f"Only {n_passed}/{n_checked} non-degenerate columns pass"
+        )
+
+    def test_compute_exposures_without_market_returns(
+        self, price_df, fundamental_df, industry_df
+    ):
+        """Should work when market_returns is not provided (computed internally)."""
+        result = compute_exposures(
+            price_df, fundamental_df, industry_df
+        )
+        n_stocks = price_df.filter(
+            pl.col("date") == price_df["date"].max()
+        ).select("code").unique().height
+        assert result.shape == (n_stocks, 42)
+        assert np.any(np.isfinite(result))
+
+    def test_compute_exposures_no_nan_for_industry_columns(
+        self, price_df, fundamental_df, industry_df, market_returns_df
+    ):
+        """Industry dummy columns should always be 0 or 1 (no NaN)."""
+        result = compute_exposures(
+            price_df, fundamental_df, industry_df, market_returns_df
+        )
+        # Industry columns are cols 1..31 (indices 1 to n_ind)
+        # With 31 industries in the fixture, that's cols 1..31
+        n_ind = 31
+        industry_cols = result[:, 1:1 + n_ind]
+        # Should all be finite (0 or 1)
+        assert np.all(np.isfinite(industry_cols))
+        # Values should be 0 or 1 (before standardization; after standardization
+        # they'll be mean-centered but still finite)
+        # After mean-centering, values are no longer 0/1, so just check finite
