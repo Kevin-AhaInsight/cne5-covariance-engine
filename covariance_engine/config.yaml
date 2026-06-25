@@ -1,0 +1,34 @@
+data:
+  history_days: 756
+  min_listed_days: 252
+  exclude_st: true
+  exclude_suspend: true
+
+regression:
+  weighting: "sqrt_mcap"
+  frequency: "daily"
+
+factor_cov:
+  volatility_pass:
+    half_life: 84
+    nw_lags: 5
+  correlation_pass:
+    half_life: 504
+    nw_lags: 2
+  vra:
+    half_life: 42
+  oba:
+    method: "eigenvalue_flooring"
+    floor_ratio: 0.01
+
+specific_risk:
+  volatility_half_life: 84
+  nw_lags: 5
+  nw_half_life: 252
+  bayesian_shrinkage: 0.25
+  vra_half_life: 42
+
+output:
+  storage: "parquet"
+  compression: "zstd"
+  compute_on_demand: true
