@@ -1,10 +1,13 @@
 # covariance_engine/utils/ewma.py
 """Exponentially-weighted moving average and Newey-West covariance estimation."""
 import numpy as np
+from numba import njit
 
 
 def compute_decay_factor(half_life: int) -> float:
     """Compute EWMA decay factor from half-life: lambda = 0.5^(1/half_life)."""
+    if half_life <= 0:
+        raise ValueError(f"half_life must be positive, got {half_life}")
     return 0.5 ** (1.0 / half_life)
 
 
@@ -21,20 +24,22 @@ def ewma_volatility(
         returns: (T,) array of daily returns.
         half_life: EWMA half-life in days.
         seed_window: Number of initial observations used to seed the variance.
-                     If None, starts from the first observation.
 
     Returns:
         (T,) array of daily volatility estimates.
     """
     lam = compute_decay_factor(half_life)
+    arr = np.asarray(returns, dtype=np.float64)
+    return _ewma_vol_numba(arr, lam, seed_window or 0)
+
+
+@njit(cache=True)
+def _ewma_vol_numba(returns: np.ndarray, lam: float, seed_window: int) -> np.ndarray:
     T = len(returns)
     var = np.empty(T, dtype=np.float64)
 
-    if seed_window is None or seed_window <= 0:
-        seed_window = 0
-
     if seed_window > 0 and seed_window < T:
-        var[seed_window - 1] = np.var(returns[:seed_window], ddof=0)
+        var[seed_window - 1] = np.var(returns[:seed_window])
         for t in range(seed_window, T):
             var[t] = lam * var[t - 1] + (1.0 - lam) * returns[t] ** 2
         for t in range(seed_window - 1):
@@ -44,7 +49,10 @@ def ewma_volatility(
         for t in range(1, T):
             var[t] = lam * var[t - 1] + (1.0 - lam) * returns[t] ** 2
 
-    return np.sqrt(np.maximum(var, 0.0))
+    for t in range(T):
+        if var[t] < 0.0:
+            var[t] = 0.0
+    return np.sqrt(var)
 
 
 def nw_adjusted_covariance(
@@ -65,35 +73,50 @@ def nw_adjusted_covariance(
     Returns:
         (K, K) covariance matrix, guaranteed symmetric.
     """
+    if nw_lags < 0:
+        raise ValueError(f"nw_lags must be >= 0, got {nw_lags}")
     T, K = factor_returns.shape
+    if T == 0:
+        raise ValueError("factor_returns must have at least 1 row")
     delta = compute_decay_factor(half_life)
+    arr = np.asarray(factor_returns, dtype=np.float64)
+    return _nw_cov_numba(arr, delta, nw_lags)
 
-    # Compute EWMA-de-meaned returns
-    demeaned = np.empty_like(factor_returns, dtype=np.float64)
+
+@njit(cache=True)
+def _nw_cov_numba(factor_returns: np.ndarray, delta: float, nw_lags: int) -> np.ndarray:
+    T, K = factor_returns.shape
+
+    # Pre-compute EWMA weights (most recent = largest)
+    weights = np.empty(T, dtype=np.float64)
+    for t in range(T):
+        weights[t] = delta ** (T - 1 - t)
+
+    # EWMA de-mean
+    demeaned = np.empty((T, K), dtype=np.float64)
     for k in range(K):
-        col = factor_returns[:, k].astype(np.float64)
-        # EWMA mean
         mean_k = 0.0
         w_total = 0.0
         for t in range(T):
-            w = delta ** (T - 1 - t)
-            mean_k += w * col[t]
-            w_total += w
+            mean_k += weights[t] * factor_returns[t, k]
+            w_total += weights[t]
         mean_k /= w_total
-        demeaned[:, k] = col - mean_k
+        for t in range(T):
+            demeaned[t, k] = factor_returns[t, k] - mean_k
 
-    # Compute lag-0 covariance with EWMA weights
+    # Lag-0 covariance
     cov = np.zeros((K, K), dtype=np.float64)
     w_sum = 0.0
     for t in range(T):
-        w = delta ** (T - 1 - t)
+        w = weights[t]
         w_sum += w
         for i in range(K):
+            di = demeaned[t, i]
             for j in range(K):
-                cov[i, j] += w * demeaned[t, i] * demeaned[t, j]
+                cov[i, j] += w * di * demeaned[t, j]
     cov /= w_sum
 
-    # Add lagged terms with Bartlett weights
+    # Lagged terms with Bartlett weights
     if nw_lags > 0:
         for lag in range(1, nw_lags + 1):
             n_obs = T - lag
@@ -107,12 +130,19 @@ def nw_adjusted_covariance(
                 w = delta ** (n_obs - 1 - t)
                 w_lag_sum += w
                 for i in range(K):
+                    di = demeaned[t, i]
                     for j in range(K):
-                        lag_cov[i, j] += w * demeaned[t, i] * demeaned[t + lag, j]
-            if w_lag_sum > 0:
+                        lag_cov[i, j] += w * di * demeaned[t + lag, j]
+            if w_lag_sum > 0.0:
                 lag_cov /= w_lag_sum
-            cov += w_bartlett * (lag_cov + lag_cov.T)
+            for i in range(K):
+                for j in range(K):
+                    cov[i, j] += w_bartlett * (lag_cov[i, j] + lag_cov[j, i])
 
     # Ensure symmetry
-    cov = (cov + cov.T) / 2.0
+    for i in range(K):
+        for j in range(i + 1, K):
+            avg = (cov[i, j] + cov[j, i]) / 2.0
+            cov[i, j] = avg
+            cov[j, i] = avg
     return cov
