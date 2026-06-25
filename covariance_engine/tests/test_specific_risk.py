@@ -1,0 +1,57 @@
+"""Tests for Module 5: Specific risk estimation."""
+import numpy as np
+import pytest
+from covariance_engine.specific_risk import (
+    bayesian_shrinkage,
+    compute_specific_risk,
+)
+
+
+def test_bayesian_shrinkage_extreme_outlier():
+    """Stock far from group mean -> heavily shrunk toward mean."""
+    raw = np.array([0.01, 0.01, 0.01, 0.01, 0.10])
+    mcap = np.ones(5) * 1e10
+    shrunk = bayesian_shrinkage(raw, mcap, q=0.25, n_groups=2)
+    assert shrunk[4] < raw[4]  # pulled toward mean
+    assert shrunk[4] > 0.01  # but not all the way
+
+
+def test_bayesian_shrinkage_near_mean_unchanged():
+    """Stock near group mean should barely change."""
+    raw = np.array([0.02, 0.02, 0.0201, 0.0199, 0.02])
+    mcap = np.ones(5) * 1e10
+    shrunk = bayesian_shrinkage(raw, mcap, q=0.25)
+    assert np.allclose(shrunk, raw, rtol=0.05)
+
+
+def test_bayesian_shrinkage_preserves_length():
+    """Output same length as input."""
+    rng = np.random.default_rng(42)
+    raw = rng.uniform(0.01, 0.1, 100)
+    mcap = rng.uniform(1e9, 1e11, 100)
+    shrunk = bayesian_shrinkage(raw, mcap, q=0.25)
+    assert len(shrunk) == 100
+
+
+def test_compute_specific_risk_output_shape():
+    """Returns (N,) non-negative array."""
+    rng = np.random.default_rng(42)
+    T, N = 500, 50
+    specific_returns = rng.normal(0, 0.02, (T, N))
+    mcap = rng.uniform(1e9, 1e11, N)
+    sigma = compute_specific_risk(specific_returns, mcap)
+    assert sigma.shape == (N,)
+    assert np.all(sigma > 0)
+    assert np.all(np.isfinite(sigma))
+
+
+def test_specific_risk_higher_for_volatile_stocks():
+    """Stocks with higher specific variance -> higher risk estimates."""
+    rng = np.random.default_rng(42)
+    T, N = 500, 20
+    low_vol = rng.normal(0, 0.005, (T, N // 2))
+    high_vol = rng.normal(0, 0.020, (T, N // 2))
+    returns = np.hstack([low_vol, high_vol])
+    mcap = np.ones(N) * 1e10
+    sigma = compute_specific_risk(returns, mcap)
+    assert np.median(sigma[N // 2:]) > np.median(sigma[:N // 2])
