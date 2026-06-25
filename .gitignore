@@ -3,3 +3,34 @@ __pycache__/
 *.egg-info/
 .superpowers/
 .claude/
+
+# Data files (large binaries)
+data/
+*.parquet
+*.db
+*.csv
+
+# Build artifacts
+dist/
+build/
+*.so
+
+# Virtual environments
+.env
+.venv
+venv/
+
+# IDE configs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/

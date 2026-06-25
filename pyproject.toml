@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "covariance-engine"
 version = "0.1.0"
@@ -8,7 +12,7 @@ dependencies = [
     "numba>=0.58",
     "polars>=0.19",
     "pyarrow>=13.0",
-    "baostock",
+    "baostock>=0.8",
     "apscheduler>=3.10",
     "pyyaml>=6.0",
 ]
