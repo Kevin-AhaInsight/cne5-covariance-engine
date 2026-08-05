@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.egg-info/
 .superpowers/
+.worktrees/
 .claude/
 
 # Data files (large binaries)
