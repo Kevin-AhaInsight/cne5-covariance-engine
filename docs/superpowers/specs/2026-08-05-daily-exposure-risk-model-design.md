@@ -15,6 +15,14 @@ Improve the CNE5D-style covariance engine by replacing terminal-date historical 
 
 ## Architecture
 
+### Historical price backfill
+
+The existing price cache contains about 1,006 trading days. That is insufficient for a strict daily-exposure backtest because a complete Momentum exposure needs 525 observations and the long factor-correlation estimate needs a further 504 observations before the first fully formed out-of-sample forecast.
+
+Add a one-time historical price backfill through AKShare/EastMoney to extend unadjusted daily prices to at least January 2016. Merge by `(date, code)`, prefer already validated local rows on overlap, and retain the existing Sina loader for daily incremental updates. Persist the extended cache so subsequent runs do not repeat the full download.
+
+If the historical source is unavailable, complete code-level and shortened-window validation using local data, but mark the strict long-history forecast acceptance test as unmet. The system must not present a shortened or terminal-exposure test as the strict CNE5D result.
+
 ### Daily exposure archive
 
 Create an incremental point-in-time exposure archive:
@@ -172,4 +180,3 @@ The evaluation is strictly out of sample and mirrors the daily model:
 - Incomplete factor coverage triggers structured warnings and deterministic imputation.
 - Corrupt or incompatible caches are ignored without deleting them, and are reported with their paths.
 - A daily matrix is not published if numerical invariants fail, because a stale valid matrix is safer than an invalid replacement.
-
