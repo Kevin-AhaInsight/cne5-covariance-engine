@@ -18,6 +18,7 @@ from covariance_engine.return_quality import (
     load_return_corrections,
     pending_candidates,
     repair_project_price_caches,
+    resolve_candidates_with_checkpoints,
     resolve_candidates,
     sanitize_price_returns,
     save_return_corrections,
@@ -526,3 +527,88 @@ def test_repair_materializes_unresolved_as_missing_in_both_caches(tmp_path):
         assert event["daily_return"] is None
         assert event["preclose"] == 337.0
         assert path.exists()
+
+
+def test_checkpointed_resolution_saves_each_batch_and_reports_progress(
+    tmp_path, monkeypatch, capsys,
+):
+    import covariance_engine.return_quality as return_quality
+
+    candidates = pl.DataFrame({
+        "code": ["sh.600000", "sh.600001", "sh.600002"],
+        "date": ["2025-07-29"] * 3,
+        "original_return": [-0.30, -0.31, -0.32],
+    })
+    path = tmp_path / "return_corrections.parquet"
+    writes = []
+    original_save = return_quality.save_return_corrections
+
+    def recording_save(target, corrections):
+        writes.append(corrections.height)
+        original_save(target, corrections)
+
+    monkeypatch.setattr(
+        return_quality, "save_return_corrections", recording_save,
+    )
+
+    result = resolve_candidates_with_checkpoints(
+        candidates,
+        path,
+        fetcher=lambda _code, start, _end: pl.DataFrame({
+            "date": [start], "daily_return": [0.01],
+        }),
+        now=NOW,
+        retry_days=7,
+        max_workers=1,
+        max_attempts=1,
+        request_interval_seconds=0.0,
+        batch_codes=1,
+    )
+
+    output = capsys.readouterr().out
+    assert writes == [1, 2, 3]
+    assert "1/3 codes" in output
+    assert "3/3 codes" in output
+    assert result.height == 3
+    assert load_return_corrections(path).height == 3
+
+
+def test_checkpointed_resolution_resumes_without_refetching_cached_codes(
+    tmp_path,
+):
+    candidates = pl.DataFrame({
+        "code": ["sh.600000", "sh.600001", "sh.600002"],
+        "date": ["2025-07-29"] * 3,
+        "original_return": [-0.30, -0.31, -0.32],
+    })
+    path = tmp_path / "return_corrections.parquet"
+    cached = pl.DataFrame({
+        "code": ["sh.600000"],
+        "date": ["2025-07-29"],
+        "original_return": [-0.30],
+        "corrected_return": [0.01],
+        "status": ["verified"],
+        "source": ["akshare_eastmoney"],
+        "checked_at": [NOW.isoformat()],
+    }, schema=CORRECTION_SCHEMA)
+    save_return_corrections(path, cached)
+    calls = []
+
+    def fetcher(code, start, _end):
+        calls.append(code)
+        return pl.DataFrame({"date": [start], "daily_return": [0.01]})
+
+    result = resolve_candidates_with_checkpoints(
+        candidates,
+        path,
+        fetcher=fetcher,
+        now=NOW,
+        retry_days=7,
+        max_workers=1,
+        max_attempts=1,
+        request_interval_seconds=0.0,
+        batch_codes=1,
+    )
+
+    assert calls == ["sh.600001", "sh.600002"]
+    assert result.height == 3

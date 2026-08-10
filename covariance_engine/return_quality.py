@@ -198,6 +198,65 @@ def resolve_candidates(
     )
 
 
+def resolve_candidates_with_checkpoints(
+    candidates: pl.DataFrame,
+    corrections_path: str | Path,
+    *,
+    fetcher: Callable[[str, str, str], pl.DataFrame],
+    now: datetime,
+    retry_days: int,
+    max_workers: int,
+    max_attempts: int,
+    request_interval_seconds: float,
+    batch_codes: int = 25,
+) -> pl.DataFrame:
+    """Resolve candidates in resumable batches with progress and ETA output."""
+    corrections = load_return_corrections(corrections_path)
+    pending = pending_candidates(
+        candidates, corrections, now=now, retry_days=retry_days,
+    )
+    all_codes = sorted(candidates["code"].unique().to_list())
+    pending_codes = sorted(pending["code"].unique().to_list())
+    total_codes = len(all_codes)
+    completed_codes = total_codes - len(pending_codes)
+    if completed_codes:
+        print(
+            f"  Return verification: {completed_codes}/{total_codes} codes "
+            "restored from checkpoint",
+            flush=True,
+        )
+    started = time.monotonic()
+    processed_this_run = 0
+    for offset in range(0, len(pending_codes), batch_codes):
+        codes = pending_codes[offset:offset + batch_codes]
+        batch = pending.filter(pl.col("code").is_in(codes))
+        corrections = resolve_candidates(
+            batch,
+            corrections,
+            fetcher=fetcher,
+            now=now,
+            retry_days=retry_days,
+            max_workers=max_workers,
+            max_attempts=max_attempts,
+            request_interval_seconds=request_interval_seconds,
+        )
+        save_return_corrections(corrections_path, corrections)
+        processed_this_run += len(codes)
+        completed = completed_codes + processed_this_run
+        elapsed = time.monotonic() - started
+        remaining = total_codes - completed
+        eta_seconds = (
+            elapsed / processed_this_run * remaining
+            if processed_this_run and remaining else 0.0
+        )
+        print(
+            f"  Return verification: {completed}/{total_codes} codes, "
+            f"ETA {eta_seconds / 60.0:.1f} min",
+            flush=True,
+        )
+    return corrections
+
+
 def fetch_akshare_daily_returns(
     code: str,
     start_date: str,
@@ -440,13 +499,54 @@ def repair_project_price_caches(
         "return_quality"
     ]
     history_before = pl.read_parquet(history_path)
-    history_after, quality = sanitize_price_returns(
+    candidates = detect_suspicious_returns(
         history_before,
-        corrections_path=corrections_path,
-        config=config,
-        fetcher=fetcher,
-        now=checked_at,
+        min_prior_observations=config["min_prior_observations"],
+        return_floor=config["suspicious_return_floor"],
+        max_intraday_abs_return=config["max_intraday_abs_return"],
     )
+    corrections_before = load_return_corrections(corrections_path)
+    pending_before = pending_candidates(
+        candidates,
+        corrections_before,
+        now=checked_at,
+        retry_days=config["unresolved_retry_days"],
+    )
+    corrections = resolve_candidates_with_checkpoints(
+        candidates,
+        corrections_path,
+        fetcher=fetcher or fetch_akshare_daily_returns,
+        now=checked_at,
+        retry_days=config["unresolved_retry_days"],
+        max_workers=config["max_workers"],
+        max_attempts=config["max_attempts"],
+        request_interval_seconds=config["request_interval_seconds"],
+    )
+    history_after = apply_return_corrections(history_before, corrections)
+    quality = evaluate_return_quality(
+        history_after,
+        lookback_days=config["risk_lookback_days"],
+        warning_ratio=config["valid_coverage_warning"],
+        severe_ratio=config["valid_coverage_severe"],
+        latest_row_ratio=config["latest_row_coverage_severe"],
+        baseline_days=config["latest_row_baseline_days"],
+    )
+    candidate_audit = candidates.select("code", "date").unique().join(
+        corrections.select("code", "date", "status"),
+        on=["code", "date"],
+        how="left",
+    )
+    quality = {
+        "suspected": candidates.height,
+        "cache_hits": candidates.height - pending_before.height,
+        "verified": candidate_audit.filter(
+            pl.col("status") == "verified"
+        ).height,
+        "unresolved": candidate_audit.filter(
+            pl.col("status") == "unresolved"
+        ).height,
+        **quality,
+    }
     changed_rows = {
         history_path.relative_to(root).as_posix(): _changed_return_rows(
             history_before, history_after,
@@ -454,7 +554,6 @@ def repair_project_price_caches(
     }
     _write_parquet_atomic(history_path, history_after)
 
-    corrections = load_return_corrections(corrections_path)
     for raw_path in raw_paths:
         before = pl.read_parquet(raw_path)
         after = apply_return_corrections(before, corrections)
