@@ -17,6 +17,7 @@ from covariance_engine.return_quality import (
     fetch_akshare_daily_returns,
     load_return_corrections,
     pending_candidates,
+    repair_project_price_caches,
     resolve_candidates,
     sanitize_price_returns,
     save_return_corrections,
@@ -431,3 +432,97 @@ def test_sanitize_uses_verified_cache_without_fetching(tmp_path):
         "latest_row_coverage": 1.0,
     }
     assert load_return_corrections(path).height == 1
+
+
+def _repair_project(tmp_path: Path) -> tuple[Path, Path, Path]:
+    history_path = tmp_path / "data" / "reference" / "price_history.parquet"
+    raw_path = tmp_path / "data" / "raw" / "price_2026-07-30.parquet"
+    manifest_path = (
+        tmp_path / "data" / "exposure_history" / "v2_old" / "manifest.json"
+    )
+    history_path.parent.mkdir(parents=True)
+    raw_path.parent.mkdir(parents=True)
+    manifest_path.parent.mkdir(parents=True)
+    companions = pl.DataFrame({
+        "code": [f"sh.{index:06d}" for index in range(9)],
+        "date": ["2025-07-29"] * 9,
+        "open": [10.0] * 9,
+        "high": [10.2] * 9,
+        "low": [9.9] * 9,
+        "close": [10.1] * 9,
+        "preclose": [10.0] * 9,
+        "volume": [1_000_000.0] * 9,
+        "amount": [10_000_000.0] * 9,
+        "daily_return": [0.01] * 9,
+    })
+    prices = pl.concat([_history_with_event(), companions])
+    prices.write_parquet(history_path)
+    prices.write_parquet(raw_path)
+    manifest_path.write_text('{"model_version": "old"}', encoding="utf-8")
+    config_path = tmp_path / "covariance_engine" / "config.yaml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        yaml.safe_dump({"return_quality": RETURN_QUALITY_CONFIG}),
+        encoding="utf-8",
+    )
+    return history_path, raw_path, manifest_path
+
+
+def test_repair_backs_up_then_materializes_verified_return(tmp_path):
+    history_path, raw_path, manifest_path = _repair_project(tmp_path)
+
+    def fetcher(code, start_date, end_date):
+        backup_root = (
+            tmp_path / "data" / "_backups"
+            / "20260810T000000Z-return-quality"
+        )
+        assert (backup_root / history_path.relative_to(tmp_path)).exists()
+        assert (backup_root / raw_path.relative_to(tmp_path)).exists()
+        assert (backup_root / manifest_path.relative_to(tmp_path)).exists()
+        original = pl.read_parquet(history_path).filter(
+            (pl.col("code") == "sz.002594")
+            & (pl.col("date") == "2025-07-29")
+        )
+        assert original["daily_return"][0] == -0.6694
+        return pl.DataFrame({
+            "date": ["2025-07-29"],
+            "daily_return": [0.0037],
+        })
+
+    metrics = repair_project_price_caches(
+        tmp_path, fetcher=fetcher, now=NOW,
+    )
+
+    assert metrics["backup_path"].endswith(
+        "data\\_backups\\20260810T000000Z-return-quality"
+    )
+    assert metrics["changed_rows"] == {
+        "data/reference/price_history.parquet": 1,
+        "data/raw/price_2026-07-30.parquet": 1,
+    }
+    for path in (history_path, raw_path):
+        event = pl.read_parquet(path).filter(
+            pl.col("date") == "2025-07-29"
+        ).row(0, named=True)
+        assert np.isclose(event["daily_return"], 0.0037)
+        assert np.isclose(event["preclose"], event["close"] / 1.0037)
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_repair_materializes_unresolved_as_missing_in_both_caches(tmp_path):
+    history_path, raw_path, _ = _repair_project(tmp_path)
+
+    def unavailable(*_):
+        raise RuntimeError("network unavailable")
+
+    repair_project_price_caches(
+        tmp_path, fetcher=unavailable, now=NOW,
+    )
+
+    for path in (history_path, raw_path):
+        event = pl.read_parquet(path).filter(
+            pl.col("date") == "2025-07-29"
+        ).row(0, named=True)
+        assert event["daily_return"] is None
+        assert event["preclose"] == 337.0
+        assert path.exists()

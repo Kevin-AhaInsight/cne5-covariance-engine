@@ -1,7 +1,9 @@
 """Historical stock-return validation and correction helpers."""
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -360,6 +362,137 @@ def sanitize_price_returns(
     }
 
 
+def _changed_return_rows(
+    before: pl.DataFrame,
+    after: pl.DataFrame,
+) -> int:
+    comparison = pl.DataFrame({
+        "before_return": before["daily_return"],
+        "after_return": after["daily_return"],
+        "before_preclose": before["preclose"],
+        "after_preclose": after["preclose"],
+    })
+    return int(comparison.select(
+        (
+            ~pl.col("before_return").eq_missing(pl.col("after_return"))
+            | ~pl.col("before_preclose").eq_missing(pl.col("after_preclose"))
+        ).sum()
+    ).item())
+
+
+def _write_parquet_atomic(path: Path, frame: pl.DataFrame) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    try:
+        frame.write_parquet(temporary, compression="zstd")
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def repair_project_price_caches(
+    project_root: Path,
+    *,
+    fetcher: Callable[[str, str, str], pl.DataFrame] | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """Back up and materialize sparse return corrections into price caches."""
+    import yaml
+
+    root = project_root.resolve()
+    checked_at = now or datetime.now(timezone.utc)
+    if checked_at.tzinfo is None:
+        checked_at = checked_at.replace(tzinfo=timezone.utc)
+    backup_root = (
+        root / "data" / "_backups"
+        / f"{checked_at.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}-return-quality"
+    ).resolve()
+    backup_root.mkdir(parents=True, exist_ok=False)
+
+    history_path = root / "data" / "reference" / "price_history.parquet"
+    raw_paths = sorted((root / "data" / "raw").glob("price_*.parquet"))
+    corrections_path = (
+        root / "data" / "reference" / "return_corrections.parquet"
+    )
+    config_path = root / "covariance_engine" / "config.yaml"
+    manifest_paths = sorted(
+        (root / "data" / "exposure_history").glob("*/manifest.json")
+    )
+    if not history_path.exists():
+        raise FileNotFoundError(history_path)
+    if not raw_paths:
+        raise FileNotFoundError(root / "data" / "raw" / "price_*.parquet")
+
+    sources = [history_path, *raw_paths, config_path, *manifest_paths]
+    if corrections_path.exists():
+        sources.append(corrections_path)
+    for source in sources:
+        if not source.exists():
+            continue
+        relative = source.resolve().relative_to(root)
+        destination = (backup_root / relative).resolve()
+        if not destination.is_relative_to(backup_root):
+            raise ValueError(f"unsafe backup destination: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))[
+        "return_quality"
+    ]
+    history_before = pl.read_parquet(history_path)
+    history_after, quality = sanitize_price_returns(
+        history_before,
+        corrections_path=corrections_path,
+        config=config,
+        fetcher=fetcher,
+        now=checked_at,
+    )
+    changed_rows = {
+        history_path.relative_to(root).as_posix(): _changed_return_rows(
+            history_before, history_after,
+        ),
+    }
+    _write_parquet_atomic(history_path, history_after)
+
+    corrections = load_return_corrections(corrections_path)
+    for raw_path in raw_paths:
+        before = pl.read_parquet(raw_path)
+        after = apply_return_corrections(before, corrections)
+        evaluate_return_quality(
+            after,
+            lookback_days=config["risk_lookback_days"],
+            warning_ratio=config["valid_coverage_warning"],
+            severe_ratio=config["valid_coverage_severe"],
+            latest_row_ratio=config["latest_row_coverage_severe"],
+            baseline_days=config["latest_row_baseline_days"],
+        )
+        changed_rows[raw_path.relative_to(root).as_posix()] = (
+            _changed_return_rows(before, after)
+        )
+        _write_parquet_atomic(raw_path, after)
+
+    return {
+        "backup_path": str(backup_root),
+        "changed_rows": changed_rows,
+        "quality": quality,
+    }
+
+
+def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Back up and repair historical stock-return caches.",
+    )
+    parser.add_argument(
+        "--project-root", default=str(Path(__file__).parents[1]),
+    )
+    args = parser.parse_args()
+    metrics = repair_project_price_caches(Path(args.project_root))
+    print(json.dumps(metrics, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
 def detect_suspicious_returns(
     prices: pl.DataFrame,
     *,
@@ -434,3 +567,7 @@ def apply_return_corrections(
         .sort("_row_order")
         .drop("_row_order", "corrected_return", "status")
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
