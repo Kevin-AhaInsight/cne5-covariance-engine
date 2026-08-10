@@ -122,13 +122,30 @@ def _archive_dates(root: Path) -> list[str]:
 
 def _latest_archive_root(base: Path) -> Path:
     """Locate the newest versioned production exposure namespace."""
+    from covariance_engine.exposure_history import MODEL_VERSION
+
     candidates = [base] + [path for path in base.glob("v*_*" ) if path.is_dir()]
     unique = list(dict.fromkeys(candidates))
-    populated = [( _archive_dates(path), path) for path in unique]
-    populated = [(dates, path) for dates, path in populated if dates]
+    populated = []
+    for path in unique:
+        dates = _archive_dates(path)
+        if not dates:
+            continue
+        try:
+            manifest = json.loads(
+                (path / "manifest.json").read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+        populated.append((dates, path, manifest.get("model_version")))
     if not populated:
         return base
-    return max(populated, key=lambda item: (item[0][-1], len(item[0])))[1]
+    return max(
+        populated,
+        key=lambda item: (
+            item[2] == MODEL_VERSION, item[0][-1], len(item[0]),
+        ),
+    )[1]
 
 
 def _returns_matrix(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 
@@ -26,6 +28,23 @@ def test_latest_archive_prefers_more_complete_namespace_on_same_end_date(
         (tmp_path / f"exposures_{date}.parquet").touch()
 
     assert _latest_archive_root(tmp_path) == versioned
+
+
+def test_latest_archive_prefers_current_model_version(tmp_path):
+    old = tmp_path / "v2_000_old"
+    current = tmp_path / "v2_zzz_current"
+    old.mkdir()
+    current.mkdir()
+    for root in (old, current):
+        (root / "exposures_2024-01-03.parquet").touch()
+    (old / "manifest.json").write_text(json.dumps({
+        "model_version": "2026.08.06.1",
+    }), encoding="utf-8")
+    (current / "manifest.json").write_text(json.dumps({
+        "model_version": "2026.08.10.1",
+    }), encoding="utf-8")
+
+    assert _latest_archive_root(tmp_path) == current
 
 
 def test_cne5d_bias_uses_twelve_trading_day_window():
