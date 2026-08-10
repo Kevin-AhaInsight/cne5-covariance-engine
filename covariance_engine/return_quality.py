@@ -1,6 +1,14 @@
 """Historical stock-return validation and correction helpers."""
 from __future__ import annotations
 
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
 import polars as pl
 
 
@@ -13,6 +21,208 @@ CORRECTION_SCHEMA = {
     "source": pl.Utf8,
     "checked_at": pl.Utf8,
 }
+
+
+def _normalize_corrections(corrections: pl.DataFrame) -> pl.DataFrame:
+    if corrections.is_empty():
+        return pl.DataFrame(schema=CORRECTION_SCHEMA)
+    normalized = corrections.select([
+        pl.col(name).cast(dtype).alias(name)
+        for name, dtype in CORRECTION_SCHEMA.items()
+    ])
+    return (
+        normalized.with_columns(
+            (pl.col("status") == "verified").cast(pl.Int8).alias("_priority")
+        )
+        .sort(["code", "date", "_priority", "checked_at"])
+        .unique(subset=["code", "date"], keep="last", maintain_order=True)
+        .drop("_priority")
+        .sort(["code", "date"])
+    )
+
+
+def load_return_corrections(path: str | Path) -> pl.DataFrame:
+    """Load the sparse correction audit, returning a typed empty cache."""
+    target = Path(path)
+    if not target.exists():
+        return pl.DataFrame(schema=CORRECTION_SCHEMA)
+    return _normalize_corrections(pl.read_parquet(target))
+
+
+def save_return_corrections(
+    path: str | Path,
+    corrections: pl.DataFrame,
+) -> None:
+    """Atomically save a unique correction audit with verified rows winning."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    _normalize_corrections(corrections).write_parquet(
+        temporary, compression="zstd",
+    )
+    os.replace(temporary, target)
+
+
+def _parse_checked_at(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def pending_candidates(
+    candidates: pl.DataFrame,
+    corrections: pl.DataFrame,
+    *,
+    now: datetime | None = None,
+    retry_days: int = 7,
+) -> pl.DataFrame:
+    """Return candidates not verified and not protected by unresolved TTL."""
+    if candidates.is_empty():
+        return candidates
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    else:
+        current = current.astimezone(timezone.utc)
+    cache = {
+        (row["code"], row["date"]): (row["status"], row["checked_at"])
+        for row in _normalize_corrections(corrections).iter_rows(named=True)
+    }
+    keep: list[bool] = []
+    for row in candidates.iter_rows(named=True):
+        cached = cache.get((row["code"], row["date"]))
+        if cached is None:
+            keep.append(True)
+            continue
+        status, checked_at = cached
+        if status == "verified":
+            keep.append(False)
+            continue
+        checked = _parse_checked_at(checked_at)
+        keep.append(
+            checked is None
+            or current - checked >= timedelta(days=retry_days)
+        )
+    return candidates.filter(pl.Series("_pending", keep))
+
+
+def resolve_candidates(
+    candidates: pl.DataFrame,
+    existing_corrections: pl.DataFrame,
+    *,
+    fetcher: Callable[[str, str, str], pl.DataFrame],
+    now: datetime | None = None,
+    retry_days: int = 7,
+    max_workers: int = 2,
+    max_attempts: int = 2,
+    request_interval_seconds: float = 0.35,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> pl.DataFrame:
+    """Resolve pending candidates in one bounded request per stock and attempt."""
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    else:
+        current = current.astimezone(timezone.utc)
+    pending = pending_candidates(
+        candidates, existing_corrections, now=current, retry_days=retry_days,
+    )
+    if pending.is_empty():
+        return _normalize_corrections(existing_corrections)
+
+    rows_by_code: dict[str, list[dict]] = {}
+    for row in pending.select(
+        "code", "date", "original_return",
+    ).iter_rows(named=True):
+        rows_by_code.setdefault(row["code"], []).append(row)
+
+    def fetch_one(code: str, rows: list[dict]) -> list[dict]:
+        start_date = min(row["date"] for row in rows)
+        end_date = max(row["date"] for row in rows)
+        response: pl.DataFrame | None = None
+        for attempt in range(max_attempts):
+            try:
+                response = fetcher(code, start_date, end_date)
+                break
+            except Exception:
+                if attempt + 1 < max_attempts:
+                    sleeper(request_interval_seconds)
+        if response is not None and request_interval_seconds > 0:
+            sleeper(request_interval_seconds)
+        values: dict[str, float] = {}
+        if response is not None and not response.is_empty():
+            for item in response.select(
+                "date", "daily_return",
+            ).iter_rows(named=True):
+                value = item["daily_return"]
+                if value is not None and np.isfinite(value):
+                    values[str(item["date"])[:10]] = float(value)
+        checked_at = current.isoformat()
+        resolved: list[dict] = []
+        for row in rows:
+            corrected = values.get(row["date"])
+            verified = corrected is not None
+            resolved.append({
+                "code": code,
+                "date": row["date"],
+                "original_return": float(row["original_return"]),
+                "corrected_return": corrected,
+                "status": "verified" if verified else "unresolved",
+                "source": "akshare_eastmoney" if verified else "unresolved",
+                "checked_at": checked_at,
+            })
+        return resolved
+
+    resolved_rows: list[dict] = []
+    worker_count = max(1, min(max_workers, len(rows_by_code)))
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = {
+            pool.submit(fetch_one, code, rows): code
+            for code, rows in rows_by_code.items()
+        }
+        for future in as_completed(futures):
+            resolved_rows.extend(future.result())
+    new_rows = pl.DataFrame(resolved_rows, schema=CORRECTION_SCHEMA)
+    return _normalize_corrections(
+        pl.concat([existing_corrections, new_rows], how="diagonal_relaxed")
+    )
+
+
+def fetch_akshare_daily_returns(
+    code: str,
+    start_date: str,
+    end_date: str,
+) -> pl.DataFrame:
+    """Fetch source-provided daily percentage returns for one stock range."""
+    import akshare as ak
+
+    raw = ak.stock_zh_a_hist(
+        symbol=code.split(".")[-1],
+        period="daily",
+        start_date=start_date.replace("-", ""),
+        end_date=end_date.replace("-", ""),
+        adjust="",
+    )
+    empty = pl.DataFrame(schema={
+        "date": pl.Utf8,
+        "daily_return": pl.Float64,
+    })
+    if raw is None or raw.empty:
+        return empty
+    if "日期" not in raw.columns or "涨跌幅" not in raw.columns:
+        raise ValueError("AKShare history response lacks 日期/涨跌幅")
+    return pl.DataFrame({
+        "date": raw["日期"].astype(str).str[:10].to_list(),
+        "daily_return": (
+            raw["涨跌幅"].astype(float).to_numpy(dtype=float) / 100.0
+        ),
+    }, schema={"date": pl.Utf8, "daily_return": pl.Float64})
 
 
 def detect_suspicious_returns(

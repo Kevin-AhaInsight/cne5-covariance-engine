@@ -1,14 +1,23 @@
 """Tests for historical return quality controls."""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
+import pandas as pd
 import polars as pl
 
 from covariance_engine.return_quality import (
     CORRECTION_SCHEMA,
     apply_return_corrections,
     detect_suspicious_returns,
+    fetch_akshare_daily_returns,
+    load_return_corrections,
+    pending_candidates,
+    resolve_candidates,
+    save_return_corrections,
 )
+
+
+NOW = datetime(2026, 8, 10, tzinfo=timezone.utc)
 
 
 def _history_with_event(
@@ -35,6 +44,45 @@ def _history_with_event(
         "volume": [1_000_000.0] * (prior_rows + 1),
         "amount": [100_000_000.0] * (prior_rows + 1),
         "daily_return": [0.0] * prior_rows + [event_return],
+    })
+
+
+def _audit_row(
+    *,
+    status: str,
+    corrected_return: float | None,
+    checked_at: str = "2026-08-10T00:00:00+00:00",
+) -> pl.DataFrame:
+    return pl.DataFrame({
+        "code": ["sz.002594"],
+        "date": ["2025-07-29"],
+        "original_return": [-0.6694],
+        "corrected_return": [corrected_return],
+        "status": [status],
+        "source": [
+            "akshare_eastmoney" if status == "verified" else "unresolved"
+        ],
+        "checked_at": [checked_at],
+    }, schema=CORRECTION_SCHEMA)
+
+
+def _empty_correction_cache() -> pl.DataFrame:
+    return pl.DataFrame(schema=CORRECTION_SCHEMA)
+
+
+def _one_candidate() -> pl.DataFrame:
+    return pl.DataFrame({
+        "code": ["sz.002594"],
+        "date": ["2025-07-29"],
+        "original_return": [-0.6694],
+    })
+
+
+def _two_dates_same_code() -> pl.DataFrame:
+    return pl.DataFrame({
+        "code": ["sz.002594", "sz.002594"],
+        "date": ["2025-07-29", "2025-08-01"],
+        "original_return": [-0.6694, -0.30],
     })
 
 
@@ -99,3 +147,148 @@ def test_unresolved_correction_sets_only_daily_return_missing():
     assert row["daily_return"] is None
     assert row["preclose"] == 337.0
     assert row["close"] == 111.42
+
+
+def test_correction_cache_is_unique_and_verified_wins(tmp_path):
+    path = tmp_path / "return_corrections.parquet"
+    unresolved = _audit_row(status="unresolved", corrected_return=None)
+    verified = _audit_row(status="verified", corrected_return=0.0037)
+
+    save_return_corrections(path, pl.concat([unresolved, verified]))
+    loaded = load_return_corrections(path)
+
+    assert loaded.height == 1
+    assert loaded["status"][0] == "verified"
+    assert loaded.schema == CORRECTION_SCHEMA
+
+
+def test_missing_correction_cache_returns_typed_empty_frame(tmp_path):
+    loaded = load_return_corrections(tmp_path / "missing.parquet")
+
+    assert loaded.is_empty()
+    assert loaded.schema == CORRECTION_SCHEMA
+
+
+def test_verified_and_recent_unresolved_are_not_pending():
+    candidates = detect_suspicious_returns(_history_with_event())
+    verified = _audit_row(status="verified", corrected_return=0.0037)
+    recent_unresolved = _audit_row(status="unresolved", corrected_return=None)
+
+    assert pending_candidates(candidates, verified, now=NOW).is_empty()
+    assert pending_candidates(candidates, recent_unresolved, now=NOW).is_empty()
+
+
+def test_expired_unresolved_is_pending_again():
+    candidates = detect_suspicious_returns(_history_with_event())
+    expired = _audit_row(
+        status="unresolved",
+        corrected_return=None,
+        checked_at="2026-08-01T00:00:00+00:00",
+    )
+
+    pending = pending_candidates(
+        candidates, expired, now=NOW, retry_days=7,
+    )
+
+    assert pending.select("code", "date").rows() == [
+        ("sz.002594", "2025-07-29"),
+    ]
+
+
+def test_multiple_dates_for_one_code_use_one_fetch_call():
+    calls = []
+
+    def fetcher(code, start_date, end_date):
+        calls.append((code, start_date, end_date))
+        return pl.DataFrame({
+            "date": [start_date, end_date],
+            "daily_return": [0.01, -0.02],
+        })
+
+    result = resolve_candidates(
+        _two_dates_same_code(),
+        _empty_correction_cache(),
+        fetcher=fetcher,
+        now=NOW,
+        request_interval_seconds=0.0,
+        sleeper=lambda _: None,
+    )
+
+    assert calls == [("sz.002594", "2025-07-29", "2025-08-01")]
+    assert result.filter(pl.col("status") == "verified").height == 2
+
+
+def test_fetch_failure_retries_once_then_records_unresolved():
+    calls = []
+
+    def fetcher(*_):
+        calls.append(1)
+        raise RuntimeError("network unavailable")
+
+    result = resolve_candidates(
+        _one_candidate(),
+        _empty_correction_cache(),
+        fetcher=fetcher,
+        now=NOW,
+        request_interval_seconds=0.0,
+        sleeper=lambda _: None,
+    )
+
+    assert len(calls) == 2
+    assert result["status"].to_list() == ["unresolved"]
+    assert result["corrected_return"].null_count() == 1
+
+
+def test_transient_failure_retries_once_then_uses_result():
+    calls = []
+
+    def fetcher(code, start_date, end_date):
+        calls.append((code, start_date, end_date))
+        if len(calls) == 1:
+            raise RuntimeError("temporary failure")
+        return pl.DataFrame({
+            "date": ["2025-07-29"],
+            "daily_return": [0.0037],
+        })
+
+    result = resolve_candidates(
+        _one_candidate(),
+        _empty_correction_cache(),
+        fetcher=fetcher,
+        now=NOW,
+        request_interval_seconds=0.0,
+        sleeper=lambda _: None,
+    )
+
+    assert len(calls) == 2
+    assert result["status"].to_list() == ["verified"]
+    assert np.isclose(result["corrected_return"][0], 0.0037)
+
+
+def test_akshare_fetcher_uses_exact_range_and_converts_percent(monkeypatch):
+    import akshare as ak
+
+    calls = []
+
+    def fake_history(**kwargs):
+        calls.append(kwargs)
+        return pd.DataFrame({
+            "日期": ["2025-07-29"],
+            "涨跌幅": [0.37],
+        })
+
+    monkeypatch.setattr(ak, "stock_zh_a_hist", fake_history)
+
+    result = fetch_akshare_daily_returns(
+        "sz.002594", "2025-07-29", "2025-07-29",
+    )
+
+    assert calls == [{
+        "symbol": "002594",
+        "period": "daily",
+        "start_date": "20250729",
+        "end_date": "20250729",
+        "adjust": "",
+    }]
+    assert result["date"].to_list() == ["2025-07-29"]
+    assert np.isclose(result["daily_return"][0], 0.0037)
