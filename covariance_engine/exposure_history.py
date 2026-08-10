@@ -16,7 +16,7 @@ from covariance_engine.errors import RiskModelInputError
 
 FACTOR_COUNT = 42
 SCHEMA_VERSION = 2
-MODEL_VERSION = "2026.08.10.1"
+MODEL_VERSION = "2026.08.10.2"
 _REFERENCE_INPUTS = ("industry_df", "fundamental_history", "total_shares")
 
 

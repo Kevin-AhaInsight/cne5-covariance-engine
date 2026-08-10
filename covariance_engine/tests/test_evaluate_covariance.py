@@ -5,6 +5,7 @@ import json
 import numpy as np
 import pytest
 
+from covariance_engine.exposure_history import MODEL_VERSION
 from covariance_engine.tests import evaluate_covariance as evaluator
 from covariance_engine.tests.evaluate_covariance import (
     CNE5D_BIAS_WINDOW,
@@ -41,7 +42,7 @@ def test_latest_archive_prefers_current_model_version(tmp_path):
         "model_version": "2026.08.06.1",
     }), encoding="utf-8")
     (current / "manifest.json").write_text(json.dumps({
-        "model_version": "2026.08.10.1",
+        "model_version": MODEL_VERSION,
     }), encoding="utf-8")
 
     assert _latest_archive_root(tmp_path) == current

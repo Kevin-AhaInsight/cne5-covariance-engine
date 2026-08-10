@@ -26,8 +26,8 @@ from covariance_engine.exposure_history import (
 )
 
 
-def test_model_version_invalidates_pre_hsigma_fix_archives():
-    assert exposure_history.MODEL_VERSION == "2026.08.10.1"
+def test_model_version_invalidates_pre_return_quality_archives():
+    assert exposure_history.MODEL_VERSION == "2026.08.10.2"
 
 
 def test_fundamentals_asof_never_uses_future_report():
