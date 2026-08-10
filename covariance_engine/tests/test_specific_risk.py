@@ -1,4 +1,6 @@
 """Tests for Module 5: Specific risk estimation."""
+import warnings
+
 import numpy as np
 import pytest
 from covariance_engine.specific_risk import (
@@ -6,6 +8,16 @@ from covariance_engine.specific_risk import (
     bayesian_shrinkage,
     compute_specific_risk,
 )
+
+
+def test_specific_vra_ignores_fully_missing_days_without_warning():
+    returns = np.array([[np.nan, np.nan], [1.0, 1.0]])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        result = _vra_adjustment(returns, np.ones(2), half_life=42)
+
+    np.testing.assert_allclose(result, np.ones(2))
 
 
 def test_specific_vra_applies_volatility_multiplier_directly():

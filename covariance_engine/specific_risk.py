@@ -180,7 +180,15 @@ def _vra_adjustment(
     standardized = specific_returns / sigma_safe[np.newaxis, :]  # (T, N)
 
     # Cross-sectional RMS for every day, excluding unavailable observations.
-    B_t = np.sqrt(np.nanmean(standardized ** 2, axis=1))  # (T,)
+    finite = np.isfinite(standardized)
+    counts = finite.sum(axis=1)
+    mean_squares = np.divide(
+        np.where(finite, standardized ** 2, 0.0).sum(axis=1),
+        counts,
+        out=np.full(len(standardized), np.nan),
+        where=counts > 0,
+    )
+    B_t = np.sqrt(mean_squares)  # (T,)
     B_t = B_t[np.isfinite(B_t)]
     if len(B_t) == 0:
         return sigma.copy()
