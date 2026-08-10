@@ -13,7 +13,9 @@ PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-CNE5D_BIAS_WINDOW = 252
+CNE5D_BIAS_WINDOW = 12
+CNE5D_SMOOTHING_WINDOW = 63
+LONG_HORIZON_BIAS_WINDOW = 252
 EXPOSURE_LOOKBACK = 525
 RISK_LOOKBACK = 504
 STRICT_HISTORY_DAYS = EXPOSURE_LOOKBACK + RISK_LOOKBACK + CNE5D_BIAS_WINDOW
@@ -74,9 +76,39 @@ def rolling_bias_stats(
     }
 
 
-def _summarize(stats: dict) -> dict[str, float]:
+def trailing_mean(values: np.ndarray, window: int) -> np.ndarray:
+    """Return a complete-window trailing mean aligned to *values*."""
+    values = np.asarray(values, dtype=float)
+    result = np.full(values.shape, np.nan)
+    for end in range(window - 1, len(values)):
+        sample = values[end - window + 1:end + 1]
+        if np.isfinite(sample).all():
+            result[end] = float(np.mean(sample))
+    return result
+
+
+def fixed_weight_portfolio_returns(
+    returns: np.ndarray, portfolios: np.ndarray,
+) -> np.ndarray:
+    """Apply fixed ex-ante weights, treating unavailable stock returns as zero."""
+    clean_returns = np.nan_to_num(
+        returns, nan=0.0, posinf=0.0, neginf=0.0,
+    )
+    return clean_returns @ portfolios.T
+
+
+def _summarize(
+    stats: dict, smoothing_window: int | None = CNE5D_SMOOTHING_WINDOW,
+) -> dict[str, float]:
+    def mean(name: str) -> float:
+        values = np.asarray(stats[name], dtype=float)
+        if smoothing_window is not None:
+            values = trailing_mean(values, smoothing_window)
+        finite = values[np.isfinite(values)]
+        return float(np.mean(finite)) if len(finite) else float("nan")
+
     return {
-        name: float(np.nanmean(stats[name])) if len(stats[name]) else float("nan")
+        name: mean(name)
         for name in ("mean_bias", "mrad", "p5_bias", "p95_bias")
     }
 
@@ -192,7 +224,9 @@ def _evaluate_model(
     }
     realized_factor = factor_returns[RISK_LOOKBACK:]
     realized_specific = specific_returns[RISK_LOOKBACK:]
-    realized_portfolio = returns[RISK_LOOKBACK:] @ portfolios.T
+    realized_portfolio = fixed_weight_portfolio_returns(
+        returns[RISK_LOOKBACK:], portfolios,
+    )
     predicted_factor = {
         method: np.full_like(realized_factor, np.nan) for method in OBA_METHODS
     }
@@ -239,6 +273,34 @@ def _evaluate_model(
                 realized_portfolio, predicted_portfolio[method]
             )),
         }
+    result["long_horizon_252d"] = {
+        "specific": _summarize(
+            rolling_bias_stats(
+                realized_specific, predicted_specific,
+                window=LONG_HORIZON_BIAS_WINDOW,
+            ),
+            smoothing_window=None,
+        ),
+        "methods": {
+            method: {
+                "pure_factors": _summarize(
+                    rolling_bias_stats(
+                        realized_factor, predicted_factor[method],
+                        window=LONG_HORIZON_BIAS_WINDOW,
+                    ),
+                    smoothing_window=None,
+                ),
+                "portfolios": _summarize(
+                    rolling_bias_stats(
+                        realized_portfolio, predicted_portfolio[method],
+                        window=LONG_HORIZON_BIAS_WINDOW,
+                    ),
+                    smoothing_window=None,
+                ),
+            }
+            for method in OBA_METHODS
+        },
+    }
     return result
 
 
@@ -308,6 +370,7 @@ def main(short_window_diagnostic: bool = False) -> int:
         print(f"  specific: {model['specific']}")
         for method, values in model["methods"].items():
             print(f"  {method}: {values}")
+        print(f"  long_horizon_252d: {model['long_horizon_252d']}")
     print(f"\nReport: {report_path}")
     return 0
 

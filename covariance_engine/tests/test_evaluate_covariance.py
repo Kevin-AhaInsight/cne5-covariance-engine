@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from covariance_engine.tests import evaluate_covariance as evaluator
 from covariance_engine.tests.evaluate_covariance import (
     CNE5D_BIAS_WINDOW,
     _latest_archive_root,
@@ -27,8 +28,8 @@ def test_latest_archive_prefers_more_complete_namespace_on_same_end_date(
     assert _latest_archive_root(tmp_path) == versioned
 
 
-def test_cne5d_bias_uses_twelve_month_window_in_daily_observations():
-    assert CNE5D_BIAS_WINDOW == 252
+def test_cne5d_bias_uses_twelve_trading_day_window():
+    assert CNE5D_BIAS_WINDOW == 12
 
 
 def test_weighted_bias_mean_uses_market_caps():
@@ -46,9 +47,43 @@ def test_common_sample_requires_same_dates_and_portfolios():
 
 
 def test_strict_history_gate_includes_exposure_risk_and_bias_windows():
-    assert not has_strict_history(525 + 504 + 252 - 1)
-    assert has_strict_history(525 + 504 + 252)
-    assert STRICT_ARCHIVE_DAYS == 504 + 252 + 1
+    assert not has_strict_history(525 + 504 + 12 - 1)
+    assert has_strict_history(525 + 504 + 12)
+    assert STRICT_ARCHIVE_DAYS == 504 + 12 + 1
+
+
+def test_trailing_mean_requires_complete_sixty_three_day_window():
+    values = np.arange(1.0, 65.0)
+
+    result = evaluator.trailing_mean(values, window=63)
+
+    assert len(result) == len(values)
+    assert np.isnan(result[:62]).all()
+    assert np.isclose(result[62], np.mean(values[:63]))
+    assert np.isclose(result[63], np.mean(values[1:64]))
+
+
+def test_summary_uses_smoothed_cne5d_statistic_series():
+    values = np.ones(64)
+    values[-1] = 100.0
+    stats = {
+        name: values.copy()
+        for name in ("mean_bias", "mrad", "p5_bias", "p95_bias")
+    }
+
+    result = evaluator._summarize(stats)
+
+    expected = np.mean([1.0, np.mean(values[1:64])])
+    assert np.isclose(result["mean_bias"], expected)
+
+
+def test_fixed_weight_portfolio_returns_treat_missing_stock_return_as_zero():
+    returns = np.array([[0.01, np.nan], [np.inf, -0.02]])
+    portfolios = np.array([[0.5, 0.5]])
+
+    result = evaluator.fixed_weight_portfolio_returns(returns, portfolios)
+
+    np.testing.assert_allclose(result[:, 0], [0.005, -0.01])
 
 
 def test_bias_statistic_detects_over_and_under_scaled_forecasts():
