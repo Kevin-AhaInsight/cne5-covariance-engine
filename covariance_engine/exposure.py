@@ -438,6 +438,8 @@ def _rstr_latest(
     N, T_len = log_excess_matrix.shape
     T_lookback = total - skip  # 504
     rstr = np.full(N, np.nan)
+    if T_len < total:
+        return rstr
 
     weights = np.empty(T_lookback, dtype=np.float64)
     delta = 0.5 ** (1.0 / half_life)
@@ -1402,7 +1404,7 @@ def orthogonalize(
     references : np.ndarray
         (N, K) array of reference factors to regress against.
     weights : np.ndarray
-        (N,) positive regression weights (e.g. sqrt(market cap)).
+        (N,) positive regression weights (e.g. market cap).
 
     Returns
     -------
@@ -1814,6 +1816,9 @@ def compute_exposures(
             size_buckets,
         )
 
+        ind_code_map = dict(zip(
+            industry_df["code"].to_list(), industry_df["industry"].to_list(),
+        ))
         industries = np.array(
             [ind_code_map.get(code, "UNKNOWN") for code in codes], dtype=object
         )
@@ -1855,7 +1860,7 @@ def compute_exposures(
     cap_weights = np.where(
         np.isfinite(mcap) & (mcap > 0), mcap, 0.0,
     )
-    regression_weights = np.sqrt(cap_weights)
+    regression_weights = cap_weights
     w_sum = np.nansum(cap_weights)
 
     K = X.shape[1]

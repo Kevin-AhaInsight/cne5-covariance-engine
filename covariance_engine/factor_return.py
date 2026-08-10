@@ -38,7 +38,7 @@ def weighted_ls_regression(
         y: (N,) return vector.
         w: (N,) weight vector. The effective observation weight in the
            sum-of-squares is w_n (i.e. sqrt(w_n) is applied to each
-           observation). Pass sqrt(market_cap) for CNE5 cap-weighted
+           observation). Pass market_cap for CNE5 cap-weighted
            regression.
 
     Returns:
@@ -68,7 +68,7 @@ def daily_cross_sectional_regression(
     For each day t:
         r_t = X @ f_t + u_t
 
-    solved via WLS with sqrt(market_cap) weights.
+    solved via WLS with market_cap weights.
 
     Args:
         daily_returns: (T, N) daily stock returns.
@@ -86,7 +86,7 @@ def daily_cross_sectional_regression(
     K = exposures.shape[1]
     min_valid = K + 10  # minimum stocks needed for the regression
 
-    weights = np.sqrt(np.maximum(market_caps, 0.0))
+    weights = np.maximum(market_caps, 0.0)
 
     constraint_basis = None
     if industry_count is not None:
@@ -163,7 +163,7 @@ def daily_cross_sectional_regression_time_varying(
         X_t = exposures[t]
         y_t = daily_returns[t]
         caps_t = market_caps[t]
-        weights = np.sqrt(np.maximum(caps_t, 0.0))
+        weights = np.maximum(caps_t, 0.0)
         valid = (
             np.isfinite(y_t)
             & np.isfinite(weights)

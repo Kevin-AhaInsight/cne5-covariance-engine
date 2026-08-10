@@ -261,7 +261,11 @@ def bayesian_shrinkage(
             continue
         g_sigma = raw_sigma[idx]
         g_mcap = market_caps[idx]
-        prior_means[g] = np.average(g_sigma, weights=g_mcap)
+        pos = np.isfinite(g_mcap) & (g_mcap > 0)
+        if pos.any():
+            prior_means[g] = np.average(g_sigma[pos], weights=g_mcap[pos])
+        else:
+            prior_means[g] = float(np.nanmean(g_sigma))
         deltas[g] = np.sqrt(np.mean((g_sigma - prior_means[g]) ** 2))
 
     # --- 3. Apply shrinkage ---
