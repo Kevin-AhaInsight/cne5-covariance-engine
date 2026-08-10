@@ -14,6 +14,8 @@ return_quality:
   max_workers: 2
   max_attempts: 2
   request_interval_seconds: 0.35
+  sina_adjusted_concurrency: 15
+  sina_adjusted_min_proxies: 5
   risk_lookback_days: 504
   valid_coverage_warning: 0.90
   valid_coverage_severe: 0.80

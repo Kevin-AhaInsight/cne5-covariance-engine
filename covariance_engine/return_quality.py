@@ -127,6 +127,7 @@ def resolve_candidates(
     max_attempts: int = 2,
     request_interval_seconds: float = 0.35,
     sleeper: Callable[[float], None] = time.sleep,
+    verified_source: str = "akshare_eastmoney",
 ) -> pl.DataFrame:
     """Resolve pending candidates in one bounded request per stock and attempt."""
     current = now or datetime.now(timezone.utc)
@@ -178,7 +179,7 @@ def resolve_candidates(
                 "original_return": float(row["original_return"]),
                 "corrected_return": corrected,
                 "status": "verified" if verified else "unresolved",
-                "source": "akshare_eastmoney" if verified else "unresolved",
+                "source": verified_source if verified else "unresolved",
                 "checked_at": checked_at,
             })
         return resolved
@@ -209,6 +210,7 @@ def resolve_candidates_with_checkpoints(
     max_attempts: int,
     request_interval_seconds: float,
     batch_codes: int = 25,
+    verified_source: str = "akshare_eastmoney",
 ) -> pl.DataFrame:
     """Resolve candidates in resumable batches with progress and ETA output."""
     corrections = load_return_corrections(corrections_path)
@@ -239,6 +241,7 @@ def resolve_candidates_with_checkpoints(
             max_workers=max_workers,
             max_attempts=max_attempts,
             request_interval_seconds=request_interval_seconds,
+            verified_source=verified_source,
         )
         save_return_corrections(corrections_path, corrections)
         processed_this_run += len(codes)
@@ -286,6 +289,74 @@ def fetch_akshare_daily_returns(
             raw["涨跌幅"].astype(float).to_numpy(dtype=float) / 100.0
         ),
     }, schema={"date": pl.Utf8, "daily_return": pl.Float64})
+
+
+def fetch_sina_adjusted_returns_from_cache(
+    code: str,
+    start_date: str,
+    end_date: str,
+    *,
+    cache_dir: str | Path,
+) -> pl.DataFrame:
+    """Compute returns from a cached Sina qianfuquan close series."""
+    path = Path(cache_dir) / f"{code.split('.')[-1]}.parquet"
+    empty = pl.DataFrame(schema={
+        "date": pl.Utf8,
+        "daily_return": pl.Float64,
+    })
+    if not path.exists():
+        return empty
+    adjusted = (
+        pl.read_parquet(path)
+        .sort("date")
+        .with_columns(
+            (pl.col("adjusted_close") / pl.col("adjusted_close").shift(1) - 1.0)
+            .alias("daily_return")
+        )
+        .filter(
+            (pl.col("date") >= start_date)
+            & (pl.col("date") <= end_date)
+        )
+        .select("date", "daily_return")
+    )
+    return adjusted.filter(pl.col("daily_return").is_finite())
+
+
+def prepare_sina_adjusted_fetcher(
+    candidates: pl.DataFrame,
+    corrections_path: str | Path,
+    config: dict,
+    *,
+    now: datetime | None = None,
+) -> Callable[[str, str, str], pl.DataFrame]:
+    """Checkpoint missing Sina adjusted histories and return a local reader."""
+    from covariance_engine.sina_loader import fetch_sina_adjusted_closes
+
+    audit_path = Path(corrections_path)
+    existing = load_return_corrections(audit_path)
+    pending = pending_candidates(
+        candidates,
+        existing,
+        now=now,
+        retry_days=config["unresolved_retry_days"],
+    )
+    cache_dir = audit_path.parent / "sina_adjusted_parts"
+    if not pending.is_empty():
+        project_root = audit_path.parent.parent.parent
+        fetch_sina_adjusted_closes(
+            pending["code"].unique().to_list(),
+            str(project_root / "scores.json"),
+            cache_dir,
+            concurrency=config.get("sina_adjusted_concurrency", 15),
+            min_proxies=config.get("sina_adjusted_min_proxies", 5),
+        )
+
+    def fetcher(code: str, start_date: str, end_date: str) -> pl.DataFrame:
+        return fetch_sina_adjusted_returns_from_cache(
+            code, start_date, end_date, cache_dir=cache_dir,
+        )
+
+    return fetcher
 
 
 def evaluate_return_quality(
@@ -382,15 +453,29 @@ def sanitize_price_returns(
     if pending.is_empty():
         corrections = existing
     else:
+        verified_source = "akshare_eastmoney"
+        request_fetcher = fetcher
+        max_workers = config["max_workers"]
+        max_attempts = config["max_attempts"]
+        request_interval = config["request_interval_seconds"]
+        if request_fetcher is None:
+            request_fetcher = prepare_sina_adjusted_fetcher(
+                candidates, corrections_path, config, now=now,
+            )
+            verified_source = "sina_qianfuquan"
+            max_workers = config.get("sina_adjusted_concurrency", 15)
+            max_attempts = 1
+            request_interval = 0.0
         corrections = resolve_candidates(
             candidates,
             existing,
-            fetcher=fetcher or fetch_akshare_daily_returns,
+            fetcher=request_fetcher,
             now=now,
             retry_days=config["unresolved_retry_days"],
-            max_workers=config["max_workers"],
-            max_attempts=config["max_attempts"],
-            request_interval_seconds=config["request_interval_seconds"],
+            max_workers=max_workers,
+            max_attempts=max_attempts,
+            request_interval_seconds=request_interval,
+            verified_source=verified_source,
         )
         save_return_corrections(corrections_path, corrections)
     corrected = apply_return_corrections(prices, corrections)
@@ -512,15 +597,29 @@ def repair_project_price_caches(
         now=checked_at,
         retry_days=config["unresolved_retry_days"],
     )
+    verified_source = "akshare_eastmoney"
+    request_fetcher = fetcher
+    max_workers = config["max_workers"]
+    max_attempts = config["max_attempts"]
+    request_interval = config["request_interval_seconds"]
+    if request_fetcher is None:
+        request_fetcher = prepare_sina_adjusted_fetcher(
+            candidates, corrections_path, config, now=checked_at,
+        )
+        verified_source = "sina_qianfuquan"
+        max_workers = config.get("sina_adjusted_concurrency", 15)
+        max_attempts = 1
+        request_interval = 0.0
     corrections = resolve_candidates_with_checkpoints(
         candidates,
         corrections_path,
-        fetcher=fetcher or fetch_akshare_daily_returns,
+        fetcher=request_fetcher,
         now=checked_at,
         retry_days=config["unresolved_retry_days"],
-        max_workers=config["max_workers"],
-        max_attempts=config["max_attempts"],
-        request_interval_seconds=config["request_interval_seconds"],
+        max_workers=max_workers,
+        max_attempts=max_attempts,
+        request_interval_seconds=request_interval,
+        verified_source=verified_source,
     )
     history_after = apply_return_corrections(history_before, corrections)
     quality = evaluate_return_quality(

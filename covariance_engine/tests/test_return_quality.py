@@ -35,6 +35,8 @@ RETURN_QUALITY_CONFIG = {
     "max_workers": 2,
     "max_attempts": 2,
     "request_interval_seconds": 0.0,
+    "sina_adjusted_concurrency": 15,
+    "sina_adjusted_min_proxies": 5,
     "risk_lookback_days": 504,
     "valid_coverage_warning": 0.90,
     "valid_coverage_severe": 0.80,
@@ -394,6 +396,8 @@ def test_config_declares_return_quality_thresholds():
         "max_workers": 2,
         "max_attempts": 2,
         "request_interval_seconds": 0.35,
+        "sina_adjusted_concurrency": 15,
+        "sina_adjusted_min_proxies": 5,
         "risk_lookback_days": 504,
         "valid_coverage_warning": 0.90,
         "valid_coverage_severe": 0.80,
@@ -433,6 +437,45 @@ def test_sanitize_uses_verified_cache_without_fetching(tmp_path):
         "latest_row_coverage": 1.0,
     }
     assert load_return_corrections(path).height == 1
+
+
+def test_sanitize_defaults_to_sina_adjusted_returns(
+    tmp_path, monkeypatch,
+):
+    import covariance_engine.return_quality as return_quality
+
+    path = tmp_path / "data" / "reference" / "return_corrections.parquet"
+    prepared = []
+
+    def prepare(*_args, **_kwargs):
+        prepared.append(1)
+
+        def fetcher(_code, _start, _end):
+            return pl.DataFrame({
+                "date": ["2025-07-29"],
+                "daily_return": [0.0036619706419369624],
+            })
+
+        return fetcher
+
+    monkeypatch.setattr(
+        return_quality, "prepare_sina_adjusted_fetcher", prepare,
+    )
+
+    corrected, _ = sanitize_price_returns(
+        _history_with_event(),
+        corrections_path=path,
+        config=RETURN_QUALITY_CONFIG,
+        now=NOW,
+    )
+
+    assert prepared == [1]
+    event = corrected.filter(pl.col("date") == "2025-07-29").row(
+        0, named=True,
+    )
+    assert np.isclose(event["daily_return"], 0.0036619706419369624)
+    audit = load_return_corrections(path).row(0, named=True)
+    assert audit["source"] == "sina_qianfuquan"
 
 
 def _repair_project(tmp_path: Path) -> tuple[Path, Path, Path]:
