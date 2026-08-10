@@ -455,3 +455,134 @@ def test_incremental_merge_fills_missing_code_on_existing_date():
 
     assert result.sort("code")["code"].to_list() == ["sh.600000", "sz.000001"]
     assert result.filter(pl.col("code") == "sh.600000")["close"][0] == 10.0
+
+
+def _price_cache_frame(dates):
+    count = len(dates)
+    return pl.DataFrame({
+        "code": ["sh.600000"] * count,
+        "date": dates,
+        "open": [10.0] * count,
+        "high": [10.2] * count,
+        "low": [9.8] * count,
+        "close": [10.1] * count,
+        "preclose": [10.0] * count,
+        "volume": [100.0] * count,
+        "amount": [1_000.0] * count,
+        "turn": [None] * count,
+        "daily_return": [0.01] * count,
+    })
+
+
+def _marker_finalizer(frame):
+    return frame.with_columns(pl.lit(True).alias("_return_quality_applied"))
+
+
+@patch("covariance_engine.sina_loader.fetch_sina_klines")
+def test_load_all_applies_return_quality_finalizer(
+    mock_fetch, tmp_path, monkeypatch,
+):
+    mock_fetch.return_value = _make_mock_sina_df()
+    _setup_sw_cache(str(tmp_path))
+    loader = DataLoader()
+    loader.min_listed_days = 1
+    monkeypatch.setattr(loader, "_project_root", str(tmp_path))
+    monkeypatch.setattr(
+        loader, "_finalize_price_returns", _marker_finalizer, raising=False,
+    )
+
+    result = loader.load_all("2024-06-24")["price"]
+
+    assert result["_return_quality_applied"].all()
+
+
+def test_update_price_cached_path_applies_return_quality_finalizer(
+    tmp_path, monkeypatch,
+):
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    _price_cache_frame(["2026-07-30"]).write_parquet(
+        raw_dir / "price_2026-07-30.parquet"
+    )
+    loader = DataLoader()
+    loader.min_listed_days = 1
+    monkeypatch.setattr(loader, "_project_root", str(tmp_path))
+    monkeypatch.setattr(
+        loader, "_finalize_price_returns", _marker_finalizer, raising=False,
+    )
+
+    result = loader.update_price("2026-07-30")
+
+    assert result["_return_quality_applied"].all()
+
+
+@patch("covariance_engine.sina_loader.fetch_sina_klines")
+def test_update_price_probe_skip_applies_return_quality_finalizer(
+    mock_fetch, tmp_path, monkeypatch,
+):
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    cached = _price_cache_frame(["2026-07-29"])
+    cached.write_parquet(raw_dir / "price_2026-07-29.parquet")
+    mock_fetch.return_value = cached.drop("daily_return")
+    loader = DataLoader()
+    loader.min_listed_days = 1
+    monkeypatch.setattr(loader, "_project_root", str(tmp_path))
+    monkeypatch.setattr(
+        loader, "_finalize_price_returns", _marker_finalizer, raising=False,
+    )
+
+    result = loader.update_price("2026-07-30")
+
+    assert result["_return_quality_applied"].all()
+
+
+@patch("covariance_engine.sina_loader.fetch_sina_klines")
+def test_update_price_incremental_merge_applies_return_quality_finalizer(
+    mock_fetch, tmp_path, monkeypatch,
+):
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    _price_cache_frame(["2026-07-29"]).write_parquet(
+        raw_dir / "price_2026-07-29.parquet"
+    )
+    _setup_sw_cache(str(tmp_path), codes=["sh.600000"])
+    fetched = _price_cache_frame(["2026-07-29", "2026-07-30"]).drop(
+        "daily_return"
+    )
+    mock_fetch.return_value = fetched
+    loader = DataLoader()
+    loader.min_listed_days = 1
+    monkeypatch.setattr(loader, "_project_root", str(tmp_path))
+    monkeypatch.setattr(
+        loader, "_finalize_price_returns", _marker_finalizer, raising=False,
+    )
+
+    result = loader.update_price("2026-07-30")
+
+    assert result["_return_quality_applied"].all()
+    assert result["date"].max() == "2026-07-30"
+
+
+@patch("covariance_engine.sina_loader.fetch_sina_klines")
+def test_update_price_zero_new_rows_applies_return_quality_finalizer(
+    mock_fetch, tmp_path, monkeypatch,
+):
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    cached = _price_cache_frame(["2026-07-29"])
+    cached.write_parquet(raw_dir / "price_2026-07-29.parquet")
+    _setup_sw_cache(str(tmp_path), codes=["sh.600000"])
+    probe = _price_cache_frame(["2026-07-30"]).drop("daily_return")
+    full = cached.drop("daily_return")
+    mock_fetch.side_effect = [probe, full]
+    loader = DataLoader()
+    loader.min_listed_days = 1
+    monkeypatch.setattr(loader, "_project_root", str(tmp_path))
+    monkeypatch.setattr(
+        loader, "_finalize_price_returns", _marker_finalizer, raising=False,
+    )
+
+    result = loader.update_price("2026-07-30")
+
+    assert result["_return_quality_applied"].all()

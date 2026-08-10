@@ -106,6 +106,7 @@ class DataLoader:
                 (pl.col("date") >= start_date) & (pl.col("date") <= end_date)
             )
             price_df = clean_suspend_returns(price_df)
+            price_df = self._finalize_price_returns(price_df)
             price_df = self._filter_min_listed(price_df)
         else:
             price_df = raw_df
@@ -192,6 +193,7 @@ class DataLoader:
             existing = self._filter_price_window(
                 existing, end_date, preserve_long_history=has_long_history
             )
+            existing = self._finalize_price_returns(existing)
             existing = self._filter_min_listed(existing)
             return existing
 
@@ -210,6 +212,7 @@ class DataLoader:
             existing = self._filter_price_window(
                 existing, end_date, preserve_long_history=has_long_history
             )
+            existing = self._finalize_price_returns(existing)
             existing = self._filter_min_listed(existing)
             return existing
 
@@ -231,6 +234,11 @@ class DataLoader:
 
             if n_new_rows == 0:
                 print("  No new data to append")
+                existing = self._filter_price_window(
+                    existing, end_date, preserve_long_history=has_long_history
+                )
+                existing = self._finalize_price_returns(existing)
+                existing = self._filter_min_listed(existing)
                 return existing
 
             # Compute daily_return for new rows, concat
@@ -243,6 +251,7 @@ class DataLoader:
         updated = self._filter_price_window(
             updated, end_date, preserve_long_history=has_long_history
         )
+        updated = self._finalize_price_returns(updated)
         updated = self._filter_min_listed(updated)
 
         # Save updated price
@@ -273,6 +282,30 @@ class DataLoader:
         return frame.filter(
             (pl.col("date") >= start_date) & (pl.col("date") <= end_date)
         )
+
+    def _finalize_price_returns(self, frame: pl.DataFrame) -> pl.DataFrame:
+        """Apply sparse corrections and enforce return-data quality gates."""
+        from covariance_engine.return_quality import sanitize_price_returns
+
+        corrections_path = os.path.join(
+            self._project_root,
+            "data",
+            "reference",
+            "return_corrections.parquet",
+        )
+        corrected, metrics = sanitize_price_returns(
+            frame,
+            corrections_path=corrections_path,
+            config=self.config["return_quality"],
+        )
+        print(
+            "  Return quality: "
+            f"suspected={metrics['suspected']}, "
+            f"verified={metrics['verified']}, "
+            f"unresolved={metrics['unresolved']}, "
+            f"status={metrics['status']}"
+        )
+        return corrected
 
     # ------------------------------------------------------------------
     # Data filtering

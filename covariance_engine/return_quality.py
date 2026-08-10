@@ -296,6 +296,70 @@ def evaluate_return_quality(
     }
 
 
+def sanitize_price_returns(
+    prices: pl.DataFrame,
+    *,
+    corrections_path: str | Path,
+    config: dict,
+    fetcher: Callable[[str, str, str], pl.DataFrame] | None = None,
+    now: datetime | None = None,
+) -> tuple[pl.DataFrame, dict[str, float | int | str]]:
+    """Detect, resolve, apply, audit, and quality-check stock returns."""
+    candidates = detect_suspicious_returns(
+        prices,
+        min_prior_observations=config["min_prior_observations"],
+        return_floor=config["suspicious_return_floor"],
+        max_intraday_abs_return=config["max_intraday_abs_return"],
+    )
+    existing = load_return_corrections(corrections_path)
+    pending = pending_candidates(
+        candidates,
+        existing,
+        now=now,
+        retry_days=config["unresolved_retry_days"],
+    )
+    if pending.is_empty():
+        corrections = existing
+    else:
+        corrections = resolve_candidates(
+            candidates,
+            existing,
+            fetcher=fetcher or fetch_akshare_daily_returns,
+            now=now,
+            retry_days=config["unresolved_retry_days"],
+            max_workers=config["max_workers"],
+            max_attempts=config["max_attempts"],
+            request_interval_seconds=config["request_interval_seconds"],
+        )
+        save_return_corrections(corrections_path, corrections)
+    corrected = apply_return_corrections(prices, corrections)
+    quality = evaluate_return_quality(
+        corrected,
+        lookback_days=config["risk_lookback_days"],
+        warning_ratio=config["valid_coverage_warning"],
+        severe_ratio=config["valid_coverage_severe"],
+        latest_row_ratio=config["latest_row_coverage_severe"],
+        baseline_days=config["latest_row_baseline_days"],
+    )
+    candidate_keys = candidates.select("code", "date").unique()
+    candidate_audit = candidate_keys.join(
+        corrections.select("code", "date", "status"),
+        on=["code", "date"],
+        how="left",
+    )
+    return corrected, {
+        "suspected": candidates.height,
+        "cache_hits": candidates.height - pending.height,
+        "verified": candidate_audit.filter(
+            pl.col("status") == "verified"
+        ).height,
+        "unresolved": candidate_audit.filter(
+            pl.col("status") == "unresolved"
+        ).height,
+        **quality,
+    }
+
+
 def detect_suspicious_returns(
     prices: pl.DataFrame,
     *,

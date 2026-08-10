@@ -18,11 +18,27 @@ from covariance_engine.return_quality import (
     load_return_corrections,
     pending_candidates,
     resolve_candidates,
+    sanitize_price_returns,
     save_return_corrections,
 )
 
 
 NOW = datetime(2026, 8, 10, tzinfo=timezone.utc)
+
+RETURN_QUALITY_CONFIG = {
+    "min_prior_observations": 60,
+    "suspicious_return_floor": -0.21,
+    "max_intraday_abs_return": 0.20,
+    "unresolved_retry_days": 7,
+    "max_workers": 2,
+    "max_attempts": 2,
+    "request_interval_seconds": 0.0,
+    "risk_lookback_days": 504,
+    "valid_coverage_warning": 0.90,
+    "valid_coverage_severe": 0.80,
+    "latest_row_coverage_severe": 0.90,
+    "latest_row_baseline_days": 20,
+}
 
 
 def _history_with_event(
@@ -382,3 +398,36 @@ def test_config_declares_return_quality_thresholds():
         "latest_row_coverage_severe": 0.90,
         "latest_row_baseline_days": 20,
     }
+
+
+def test_sanitize_uses_verified_cache_without_fetching(tmp_path):
+    path = tmp_path / "return_corrections.parquet"
+    save_return_corrections(
+        path, _audit_row(status="verified", corrected_return=0.0037),
+    )
+
+    def forbidden_fetcher(*_):
+        raise AssertionError("verified cache must avoid network")
+
+    corrected, metrics = sanitize_price_returns(
+        _history_with_event(),
+        corrections_path=path,
+        config=RETURN_QUALITY_CONFIG,
+        fetcher=forbidden_fetcher,
+        now=NOW,
+    )
+
+    event = corrected.filter(pl.col("date") == "2025-07-29").row(
+        0, named=True,
+    )
+    assert np.isclose(event["daily_return"], 0.0037)
+    assert metrics == {
+        "suspected": 1,
+        "cache_hits": 1,
+        "verified": 1,
+        "unresolved": 0,
+        "status": "ok",
+        "minimum_valid_return_ratio": 1.0,
+        "latest_row_coverage": 1.0,
+    }
+    assert load_return_corrections(path).height == 1
