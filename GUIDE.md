@@ -154,7 +154,7 @@ F = engine.get_factor_cov("2026-07-30")
 39. EarnYield       — 盈利收益率
 40. Growth          — 增长（当前为 NaN，需要5年财报）
 41. Leverage        — 杠杆率
-42. Liquidity       — 流动性（当前为 NaN，Sina 无换手率）
+42. LiquidityProxy  — abs(return) / amount 的21/63/252日滚动中位数组合
 ```
 
 ## 7. 模型评估
@@ -171,7 +171,9 @@ python covariance_engine/tests/evaluate_covariance.py
 | MRAD | 平均相对偏差，越小越好 |
 | P5 / P95 | 偏误分布的 5% / 95% 分位 |
 
-参考：当前基准 Mean Bias ~1.10（因子协方差）、~1.14（特质风险）。
+当前 CNE5D 口径使用12日 Bias Statistic 和63日 trailing mean。最新 daily-exposure
+无OBA结果：因子 Mean Bias 1.041、特质风险0.937、固定权重组合0.982；另保留
+未平滑252日结果作为长期诊断，不能与日频白皮书数值直接比较。
 
 ## 8. 每日调度
 
@@ -205,7 +207,7 @@ python -m covariance_engine.scheduler --now
 | 周末/假期跑管道 | 探针检测无新交易日，自动跳过拉取（~18s） |
 | `stock_financial_abstract` 报错 | AKShare 版本问题，`pip install akshare --upgrade` |
 | Σ 条件数过高 | MC OBA 默认行为（~10B），换成 `eigenvalue_flooring` 降至 ~100 |
-| Growth/Liquidity 全 NaN | 正常，Growth 需5年财报，Liquidity 需换手率（Sina 未提供） |
+| Growth/LiquidityProxy 全 NaN | 输入证据不足；质量门会拒绝静默生成，需检查财报或成交额缓存 |
 
 ## 目录结构
 
@@ -224,7 +226,7 @@ covariance_engine/
 │   ├── fundamental_loader.py  # AKShare 基本面拉取
 │   ├── scheduler.py       # APScheduler 每日定时
 │   ├── config.yaml        # 模型参数
-│   └── tests/             # 97个测试 + 评估/诊断脚本
+│   └── tests/             # 184个测试 + 评估/诊断脚本
 ├── data/
 │   ├── raw/               # 价格/基本面/行业 Parquet
 │   ├── reference/         # 行业分类 + 财报缓存

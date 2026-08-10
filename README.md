@@ -138,27 +138,32 @@ Dependencies: numpy, scipy, numba, polars, akshare, aiohttp-socks, py-mini-racer
 python -m pytest covariance_engine/tests/ -v
 ```
 
-The current suite contains 175 tests. The exposure tests may emit NumPy
+The current suite contains 184 tests. The exposure tests may emit NumPy
 warnings for intentionally degenerate synthetic columns; these are expected
 test fixtures, not pipeline failures.
 
 ## Covariance quality benchmark
 
-The original CNE5-style cached benchmark covers 752 test days and re-estimates
-factor covariance every 20 trading days. On the current environment it took
-576s and reported:
+The corrected CNE5D benchmark uses a 12-trading-day Bias Statistic and a
+63-trading-day trailing smoothing window. A separate unsmoothed 252-day result
+is retained as a long-horizon calibration diagnostic and must not be compared
+directly with the CNE5D white-paper table.
+
+The latest daily-exposure cached run covers 253 one-day-ahead forecasts. The
+no-OBA rolling baseline took 1,053s and reported:
 
 | Test | Mean Bias | MRAD | P5 | P95 |
 |------|----------:|-----:|---:|----:|
-| Factor covariance | 0.820 | 0.277 | 0.512 | 1.246 |
-| Specific risk | 1.145 | 0.467 | 0.482 | 1.906 |
+| Factor covariance | 1.041 | 0.279 | 0.589 | 1.611 |
+| Specific risk | 0.937 | 0.410 | 0.368 | 1.951 |
+| Fixed-weight portfolios | 0.982 | 0.203 | 0.636 | 1.389 |
 
-The benchmark is a covariance-estimation reference, not a proxy-mode
-validation: the legacy script constructs turnover-implied market caps and
-uses terminal exposures. CNE5 reference values are Mean Bias/MRAD 1.07/0.234
-for factors and 0.98/0.252 for specific risk. Do not interpret the benchmark
-as strict CNE5 replication or as proof that the proxy descriptors are
-point-in-time equivalent.
+Missing stock returns are treated as zero for fixed ex-ante portfolios. The
+full three-method rolling OBA comparison now exceeds 20 minutes because all
+756 factor-return days are valid; terminal production MC OBA is still tested
+by the real cached pipeline. Proxy-mode results remain partial point-in-time
+because historical shares, industry membership and delisted stocks are not
+fully point-in-time reconstructed.
 
 ## Parameters
 

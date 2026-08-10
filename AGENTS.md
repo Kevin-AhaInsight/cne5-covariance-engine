@@ -118,14 +118,14 @@ python run_pipeline.py 2026-07-25                # 指定日期
 python -m covariance_engine --date 2026-07-25    # CLI入口（等同于上面）
 python covariance_engine/tests/run_cached.py     # 跳过网络探测，纯本地缓存跑
 
-# 测试（当前175个）
+# 测试（当前184个）
 python -m pytest covariance_engine/tests/ -v                     # 全量
-python -m pytest covariance_engine/tests/test_exposure.py -v     # 46个暴露测试
+python -m pytest covariance_engine/tests/test_exposure.py -v     # 62个暴露测试
 python -m pytest covariance_engine/tests/test_factor_cov.py -v   # 因子协方差
 python -m pytest covariance_engine/tests/test_data_loader.py -v  # 数据加载
 python -m pytest covariance_engine/tests/ -q                     # 精简输出
 
-# 模型评估（原有 CNE5 白皮书风格偏误检验，当前环境约576s）
+# 模型评估（CNE5D 12日窗口 + 63日平滑；无OBA基线约1053s）
 python covariance_engine/tests/evaluate_covariance.py
 
 # 调度
@@ -139,22 +139,21 @@ python -m covariance_engine.scheduler --now   # 立即跑
 
 ```
 加载缓存 → Module 2 暴露 → Module 3 全历史WLS因子收益
-→ 滚动估计协方差（每20天调用库 compute_factor_covariance/compute_specific_risk）
-→ 1天外预测 vs 实际 → 60天滚动窗口 Bias Statistic → Mean B / P5 / P95 / MRAD
+→ 逐日滚动估计协方差（调用库 compute_factor_covariance/compute_specific_risk）
+→ 1天外预测 vs 实际 → 12日 Bias Statistic → 63日 trailing mean → Mean B / P5 / P95 / MRAD
 ```
 
-纯调用库函数，不修改库代码，不手写 EWMA 循环。当前环境实测约 576 秒；其中全历史 WLS 约 224 秒，38 次 Monte Carlo 滚动估计约 308 秒。
+纯调用库函数，不修改库代码，不手写 EWMA 循环。另输出未平滑的252日长期校准诊断，不能与CNE5D白皮书日频结果直接比较。修复后756个因子收益日全部有效：无OBA两模型滚动基线实测约1053秒；默认三种OBA的完整比较超过20分钟，不再沿用旧的576秒估计。
 
-### 基准结果（2023-06→2026-07，752测试日）
+### 基准结果（2023-06→2026-07，253个1日外预测，daily exposure，无OBA）
 
 | 测试项 | Mean Bias | MRAD | P5 | P95 |
 |--------|-----------|------|-----|------|
-| 因子协方差 (MC OBA) | 0.820 | 0.277 | 0.512 | 1.246 |
-| 特质风险 | 1.145 | 0.467 | 0.482 | 1.906 |
+| 因子协方差 | 1.041 | 0.279 | 0.589 | 1.611 |
+| 特质风险 | 0.937 | 0.410 | 0.368 | 1.951 |
+| 固定权重组合 | 0.982 | 0.203 | 0.636 | 1.389 |
 
-*参考：CNE5S白皮书因子Mean B=1.07 MRAD=0.234，特质Mean B=0.98 MRAD=0.252（1999-2011，12月窗口）*
-
-该原有基准脚本使用 turnover-implied 市值和终点暴露，不能作为 proxy 模式的严格验证。Mean Bias >1 表示模型低估风险，<1 表示模型高估风险；当前结果显示因子风险偏高估、特质风险偏低估。CNE5 参考值来自不同历史区间，不能直接视为同口径复刻检验。
+固定事前组合的缺失个股收益按0处理。Mean Bias >1 表示模型低估风险，<1 表示模型高估风险。当前12日结果不支持“因子风险对regime切换明显过慢”的结论；特质风险平均尺度接近1，但横截面离散度偏大。proxy模式仍存在当前股本回推、当前行业分类和生存者偏差，不能宣称严格点时复刻。
 
 ## 已知陷阱
 
@@ -171,5 +170,5 @@ python -m covariance_engine.scheduler --now   # 立即跑
 - **非交易日期**: `update_price`先用单只探针检测，周末/假期自动跳过；但`end_date`传非交易日且缓存日期小于它时仍会触发探针检查(~18s，含代理测试~15s+单只拉取~1.5s)
 - **性能诊断**: `covariance_engine/tests/diagnose_async.py` 测试6个维度（Session开销/并发吞吐/MiniRacer/基本面并行/请求分解/代理健康），用于排查异步性能问题
 - **库vs开发目录**: 开发目录有Numba缓存，库目录(`E:\...libs\covariance_engine`)首次运行编译慢。修改代码后需同步两个目录
-- **Monte Carlo OBA数值稳定性**: 独立调用 `oba_method="monte_carlo"` 可能产生较高条件数；生产管道对 MC 结果执行条件数上限处理。最近一次真实 proxy 管道的 F 条件数为 3942、Σ 条件数为 38952，均为 PSD
+- **Monte Carlo OBA数值稳定性**: 独立调用 `oba_method="monte_carlo"` 可能产生较高条件数；生产管道对 MC 结果执行条件数上限处理。最近一次真实 proxy 管道的 F 条件数为 1714、Σ 条件数为 37867，均为 PSD
 - **代码与缓存同步**: 主目录和安装库可同步代码，但 `data/` 下行情、归档和输出需要单独备份，不会随代码同步自动覆盖
