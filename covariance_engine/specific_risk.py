@@ -68,28 +68,31 @@ def _nw_adjust_all_numba(
     weights = np.empty(T, dtype=np.float64)
     for t in range(T):
         weights[t] = delta ** (T - 1 - t)
-    w_sum = 0.0
-    for t in range(T):
-        w_sum += weights[t]
-    w_sum_inv = 1.0 / w_sum
-
     for n in range(N):
         # --- EWMA-weighted mean ---
         mean = 0.0
+        valid_weight = 0.0
         for t in range(T):
-            mean += weights[t] * specific_returns[t, n]
-        mean *= w_sum_inv
+            value = specific_returns[t, n]
+            if np.isfinite(value):
+                mean += weights[t] * value
+                valid_weight += weights[t]
+        if valid_weight <= 0.0:
+            continue
+        mean /= valid_weight
 
         # --- De-mean ---
         demeaned = np.empty(T, dtype=np.float64)
         for t in range(T):
-            demeaned[t] = specific_returns[t, n] - mean
+            value = specific_returns[t, n]
+            demeaned[t] = value - mean if np.isfinite(value) else np.nan
 
         # --- gamma_0 (EWMA variance) ---
         gamma_0 = 0.0
         for t in range(T):
-            gamma_0 += weights[t] * demeaned[t] ** 2
-        gamma_0 *= w_sum_inv
+            if np.isfinite(demeaned[t]):
+                gamma_0 += weights[t] * demeaned[t] ** 2
+        gamma_0 /= valid_weight
 
         if gamma_0 <= 1e-12:
             continue
@@ -102,8 +105,11 @@ def _nw_adjust_all_numba(
             gamma_k = 0.0
             w_k_sum = 0.0
             for t in range(k, T):
-                w_k_sum += weights[t]
-                gamma_k += weights[t] * demeaned[t] * demeaned[t - k]
+                if np.isfinite(demeaned[t]) and np.isfinite(demeaned[t - k]):
+                    w_k_sum += weights[t]
+                    gamma_k += weights[t] * demeaned[t] * demeaned[t - k]
+            if w_k_sum <= 0.0:
+                continue
             gamma_k /= w_k_sum
 
             rho_k = gamma_k / gamma_0
@@ -173,8 +179,11 @@ def _vra_adjustment(
     # Standardize each day's specific returns by the current sigma estimate
     standardized = specific_returns / sigma_safe[np.newaxis, :]  # (T, N)
 
-    # Cross-sectional RMS for every day
-    B_t = np.sqrt(np.mean(standardized ** 2, axis=1))  # (T,)
+    # Cross-sectional RMS for every day, excluding unavailable observations.
+    B_t = np.sqrt(np.nanmean(standardized ** 2, axis=1))  # (T,)
+    B_t = B_t[np.isfinite(B_t)]
+    if len(B_t) == 0:
+        return sigma.copy()
 
     # EWMA of B_t
     m_t = float(B_t[0])
@@ -184,7 +193,7 @@ def _vra_adjustment(
     if m_t < 1e-12:
         m_t = 1e-12
 
-    return sigma * np.sqrt(m_t)
+    return sigma * m_t
 
 
 # ---------------------------------------------------------------------------

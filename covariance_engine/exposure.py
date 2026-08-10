@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import numpy as np
 import polars as pl
+from numba import njit
+from concurrent.futures import ThreadPoolExecutor
 
 from covariance_engine.utils.matrix_utils import (
     winsorize_by_std,
@@ -24,73 +26,81 @@ from covariance_engine.utils.matrix_utils import (
 # ---------------------------------------------------------------------------
 
 
-def _ewma_weights(length: int, half_life: int) -> np.ndarray:
-    """Compute EWMA decay weights for a trailing window of *length* days.
+def _pivot_returns(df: pl.DataFrame, value_col: str = "daily_return"):
+    """Pivot returns to (T, N) numpy matrix + aligned code list.
 
-    The most recent observation gets weight 1.0, each preceding day decays by
-    ``delta = 0.5**(1/half_life)``.
-
-    Returns
-    -------
-    np.ndarray
-        (length,) array of weights, most recent last.
+    Returns (ret_matrix, codes_list, dates_list) where ret_matrix[i, j] is
+    the return of stock codes[j] on dates[i].
     """
+    pivot = (
+        df.sort(["date", "code"])
+        .unique(subset=["date", "code"])
+        .pivot(index="date", on="code", values=value_col)
+        .sort("date")
+    )
+    # Polars pivot columns follow hash/encounter order and are not stable
+    # across calls.  Sort explicitly so row i always identifies the same stock.
+    codes = sorted(c for c in pivot.columns if c != "date")
+    dates = pivot["date"].to_list()
+    ret_matrix = pivot.select(codes).to_numpy().T.copy()  # (N, T)
+    return np.asarray(ret_matrix, dtype=np.float64), codes, dates
+
+
+def _pivot_market_returns(
+    market_returns: pl.DataFrame, dates: list[str],
+) -> np.ndarray:
+    """Align market returns to *dates*, return (T,) float64 array."""
+    mkt_col = [c for c in market_returns.columns if c != "date"][0]
+    mkt_map = dict(
+        zip(market_returns["date"].to_list(), market_returns[mkt_col].to_list())
+    )
+    arr = np.array([mkt_map.get(d, np.nan) for d in dates], dtype=np.float64)
+    return arr
+
+
+def _ewma_weights(length: int, half_life: int) -> np.ndarray:
+    """Compute EWMA decay weights for a trailing window, most-recent-last."""
     delta = 0.5 ** (1.0 / half_life)
     return delta ** np.arange(length - 1, -1, -1)
 
 
-def _rolling_ewma_regression(
-    y: np.ndarray,
-    x: np.ndarray,
-    window: int,
-    half_life: int,
+@njit(cache=True)
+def _rolling_beta_numba(
+    y: np.ndarray, x: np.ndarray, window: int, weights: np.ndarray,
 ) -> np.ndarray:
-    """Rolling univariate EWMA-weighted regression ``y = alpha + beta * x``.
-
-    For each time step ``t >= window - 1``, uses observations
-    ``[t - window + 1, t]`` with EWMA weights.
-
-    Parameters
-    ----------
-    y : np.ndarray
-        (T,) dependent variable.
-    x : np.ndarray
-        (T,) independent variable.
-    window : int
-        Trailing window length.
-    half_life : int
-        EWMA half-life in days.
-
-    Returns
-    -------
-    np.ndarray
-        (T,) beta estimates; NaN where insufficient data.
-    """
+    """Numba JIT: rolling EWMA regression for a single stock."""
     T = len(y)
     beta = np.full(T, np.nan)
     if T < window:
         return beta
 
-    weights = _ewma_weights(window, half_life)
-
     for t in range(window - 1, T):
-        y_slice = y[t - window + 1 : t + 1]
-        x_slice = x[t - window + 1 : t + 1]
-
-        valid = ~(np.isnan(y_slice) | np.isnan(x_slice))
+        start = t - window + 1
+        end = t + 1
+        valid = ~(np.isnan(y[start:end]) | np.isnan(x[start:end]))
         if valid.sum() < window // 2:
             continue
-
-        y_v = y_slice[valid]
-        x_v = x_slice[valid]
+        y_v = y[start:end][valid]
+        x_v = x[start:end][valid]
         w = weights[valid]
-        w /= w.sum()
+        w_sum = 0.0
+        for i_w in range(len(w)):
+            w_sum += w[i_w]
+        w = w / w_sum
 
-        y_bar = np.sum(w * y_v)
-        x_bar = np.sum(w * x_v)
+        y_bar = 0.0
+        x_bar = 0.0
+        for i_w in range(len(w)):
+            y_bar += w[i_w] * y_v[i_w]
+            x_bar += w[i_w] * x_v[i_w]
 
-        cov = np.sum(w * (y_v - y_bar) * (x_v - x_bar))
-        var = np.sum(w * (x_v - x_bar) ** 2)
+        cov = 0.0
+        var = 0.0
+        for i_w in range(len(w)):
+            dy = y_v[i_w] - y_bar
+            dx = x_v[i_w] - x_bar
+            cov += w[i_w] * dy * dx
+            var += w[i_w] * dx * dx
 
         if var > 1e-12:
             beta[t] = cov / var
@@ -98,28 +108,74 @@ def _rolling_ewma_regression(
     return beta
 
 
-def _rolling_residual_vol(
-    y: np.ndarray,
-    x: np.ndarray,
-    window: int,
-    half_life: int,
+@njit(cache=True)
+def _beta_latest(
+    ret_matrix: np.ndarray, mkt_ret: np.ndarray, window: int, half_life: int,
 ) -> np.ndarray:
-    """Rolling EWMA-weighted residual standard deviation from regression.
+    """Compute beta at latest date only for ALL stocks. Returns (N,) array."""
+    N, T = ret_matrix.shape
+    beta = np.full(N, np.nan)
+    if T < window:
+        return beta
 
-    Same regression as ``_rolling_ewma_regression`` but returns the
-    residual volatility rather than the beta coefficient.
-    """
+    weights = np.empty(window, dtype=np.float64)
+    delta = 0.5 ** (1.0 / half_life)
+    for k in range(window):
+        weights[k] = delta ** (window - 1 - k)
+
+    # Only compute the last window (t = T-1)
+    y_slice = ret_matrix[:, T - window:T]
+    x_slice = mkt_ret[T - window:T]
+    valid = ~(np.isnan(y_slice) | np.isnan(x_slice[np.newaxis, :]))
+
+    for i in range(N):
+        v = valid[i]
+        if v.sum() < window // 2:
+            continue
+        y_v = y_slice[i][v]
+        x_v = x_slice[v]
+        w = weights[v]
+        w_sum = 0.0
+        for i_w in range(len(w)):
+            w_sum += w[i_w]
+        w = w / w_sum
+
+        y_bar = 0.0
+        x_bar = 0.0
+        for i_w in range(len(w)):
+            y_bar += w[i_w] * y_v[i_w]
+            x_bar += w[i_w] * x_v[i_w]
+
+        cov = 0.0
+        var = 0.0
+        for i_w in range(len(w)):
+            dy = y_v[i_w] - y_bar
+            dx = x_v[i_w] - x_bar
+            cov += w[i_w] * dy * dx
+            var += w[i_w] * dx * dx
+
+        if var > 1e-12:
+            beta[i] = cov / var
+
+    return beta
+
+
+@njit(cache=True)
+def _rolling_hsigma_numba(
+    y: np.ndarray, x: np.ndarray, window: int, half_life: int, weights: np.ndarray,
+) -> np.ndarray:
+    """Numba JIT: rolling residual volatility for a single stock."""
     T = len(y)
+    lam = 0.5 ** (1.0 / half_life)
     hsigma = np.full(T, np.nan)
     if T < window:
         return hsigma
 
-    weights = _ewma_weights(window, half_life)
-
     for t in range(window - 1, T):
-        y_slice = y[t - window + 1 : t + 1]
-        x_slice = x[t - window + 1 : t + 1]
-
+        start = t - window + 1
+        end = t + 1
+        y_slice = y[start:end]
+        x_slice = x[start:end]
         valid = ~(np.isnan(y_slice) | np.isnan(x_slice))
         if valid.sum() < window // 2:
             continue
@@ -127,26 +183,151 @@ def _rolling_residual_vol(
         y_v = y_slice[valid]
         x_v = x_slice[valid]
         w = weights[valid]
-        w /= w.sum()
+        w_sum = 0.0
+        for i_w in range(len(w)):
+            w_sum += w[i_w]
+        w = w / w_sum
 
-        y_bar = np.sum(w * y_v)
-        x_bar = np.sum(w * x_v)
+        y_bar = 0.0
+        x_bar = 0.0
+        for i_w in range(len(w)):
+            y_bar += w[i_w] * y_v[i_w]
+            x_bar += w[i_w] * x_v[i_w]
 
-        cov = np.sum(w * (y_v - y_bar) * (x_v - x_bar))
-        var_x = np.sum(w * (x_v - x_bar) ** 2)
+        cov = 0.0
+        var_x = 0.0
+        for i_w in range(len(w)):
+            dy = y_v[i_w] - y_bar
+            dx = x_v[i_w] - x_bar
+            cov += w[i_w] * dy * dx
+            var_x += w[i_w] * dx * dx
 
         if var_x > 1e-12:
             beta_est = cov / var_x
             resid = y_v - beta_est * x_v
-            # EWMA residual volatility
-            lam = 0.5 ** (1.0 / half_life)
-            resid_var = np.empty(len(resid))
-            resid_var[0] = resid[0] ** 2
+            resid_var = np.empty(len(resid), dtype=np.float64)
+            resid_var[0] = resid[0] * resid[0]
             for j in range(1, len(resid)):
-                resid_var[j] = lam * resid_var[j - 1] + (1.0 - lam) * resid[j] ** 2
-            hsigma[t] = np.sqrt(max(resid_var[-1], 0.0))
+                resid_var[j] = lam * resid_var[j - 1] + (1.0 - lam) * resid[j] * resid[j]
+            last = resid_var[-1]
+            hsigma[t] = np.sqrt(last) if last > 0.0 else 0.0
 
     return hsigma
+
+
+@njit(cache=True)
+def _hsigma_latest(
+    ret_matrix: np.ndarray, mkt_ret: np.ndarray, window: int, half_life: int,
+) -> np.ndarray:
+    """Compute HSIGMA at latest date only for ALL stocks. Returns (N,) array."""
+    N, T = ret_matrix.shape
+    lam = 0.5 ** (1.0 / half_life)
+    hsigma = np.full(N, np.nan)
+    if T < window:
+        return hsigma
+
+    weights = np.empty(window, dtype=np.float64)
+    delta = 0.5 ** (1.0 / half_life)
+    for k in range(window):
+        weights[k] = delta ** (window - 1 - k)
+
+    y_slice = ret_matrix[:, T - window:T]
+    x_slice = mkt_ret[T - window:T]
+    valid = ~(np.isnan(y_slice) | np.isnan(x_slice[np.newaxis, :]))
+
+    for i in range(N):
+        v = valid[i]
+        if v.sum() < window // 2:
+            continue
+        y_v = y_slice[i][v]
+        x_v = x_slice[v]
+        w = weights[v]
+        w_sum = 0.0
+        for i_w in range(len(w)):
+            w_sum += w[i_w]
+        w = w / w_sum
+
+        y_bar = 0.0
+        x_bar = 0.0
+        for i_w in range(len(w)):
+            y_bar += w[i_w] * y_v[i_w]
+            x_bar += w[i_w] * x_v[i_w]
+
+        cov = 0.0
+        var_x = 0.0
+        for i_w in range(len(w)):
+            dy = y_v[i_w] - y_bar
+            dx = x_v[i_w] - x_bar
+            cov += w[i_w] * dy * dx
+            var_x += w[i_w] * dx * dx
+
+        if var_x > 1e-12:
+            beta_est = cov / var_x
+            resid = y_v - beta_est * x_v
+            resid_var = np.empty(len(resid), dtype=np.float64)
+            resid_var[0] = resid[0] * resid[0]
+            for j in range(1, len(resid)):
+                resid_var[j] = lam * resid_var[j - 1] + (1.0 - lam) * resid[j] * resid[j]
+            last = resid_var[-1]
+            hsigma[i] = np.sqrt(last) if last > 0.0 else 0.0
+
+    return hsigma
+
+
+@njit(cache=True)
+def _rolling_ewma_vol_numba(
+    returns: np.ndarray, window: int, lam: float,
+) -> np.ndarray:
+    """Numba JIT: rolling EWMA volatility over a trailing window."""
+    T = len(returns)
+    vol = np.full(T, np.nan)
+    if T < window:
+        return vol
+
+    for t in range(window - 1, T):
+        r_slice = returns[t - window + 1 : t + 1]
+        valid = ~np.isnan(r_slice)
+        if valid.sum() < 20:
+            continue
+        r_v = r_slice[valid]
+        n_v = len(r_v)
+        var = np.empty(n_v, dtype=np.float64)
+        var[0] = r_v[0] * r_v[0]
+        for j in range(1, n_v):
+            var[j] = lam * var[j - 1] + (1.0 - lam) * r_v[j] * r_v[j]
+        last = var[-1]
+        vol[t] = np.sqrt(last) if last > 0.0 else 0.0
+
+    return vol
+
+
+@njit(cache=True)
+def _dastd_latest(
+    ret_matrix: np.ndarray, window: int, half_life: int,
+) -> np.ndarray:
+    """Compute DASTD at latest date only for ALL stocks. Returns (N,) array."""
+    N, T = ret_matrix.shape
+    lam = 0.5 ** (1.0 / half_life)
+    dastd = np.full(N, np.nan)
+    if T < window:
+        return dastd
+
+    r_slice = ret_matrix[:, T - window:T]
+    for i in range(N):
+        r = r_slice[i]
+        valid = ~np.isnan(r)
+        if valid.sum() < 20:
+            continue
+        r_v = r[valid]
+        n_v = len(r_v)
+        var = np.empty(n_v, dtype=np.float64)
+        var[0] = r_v[0] * r_v[0]
+        for j in range(1, n_v):
+            var[j] = lam * var[j - 1] + (1.0 - lam) * r_v[j] * r_v[j]
+        last = var[-1]
+        dastd[i] = np.sqrt(last) if last > 0.0 else 0.0
+
+    return dastd
 
 
 # ---------------------------------------------------------------------------
@@ -183,49 +364,32 @@ def compute_beta(
 ) -> pl.DataFrame:
     """BETA factor: EWMA-weighted time-series regression against market.
 
-    For each stock, runs a rolling univariate regression:
-
-        r_t = alpha + beta * R_t + epsilon_t
-
-    over a trailing *window* days using EWMA weights with half-life *half_life*.
-
-    Parameters
-    ----------
-    df : pl.DataFrame
-        Must contain ``code``, ``date``, ``daily_return``.
-    market_returns : pl.DataFrame
-        Must contain ``date`` and a column with market returns
-        (cap-weighted average).
-    window : int
-        Trailing window length (default 252).
-    half_life : int
-        EWMA half-life in days (default 63).
-
-    Returns
-    -------
-    pl.DataFrame
-        Same as *df* with a ``BETA`` column added.
+    Optimised: pivots returns to (N, T) numpy, uses Numba JIT batch compute.
     """
-    # Align market returns and join
-    mkt = market_returns.sort("date")
-    mkt_col = [c for c in mkt.columns if c != "date"][0]
-    mkt = mkt.rename({mkt_col: "_mkt_ret"}).select(["date", "_mkt_ret"])
+    ret_matrix, codes, dates = _pivot_returns(df)
+    mkt_ret = _pivot_market_returns(market_returns, dates)
+
+    beta_batch = _beta_batch(ret_matrix, mkt_ret, window, half_life)  # (N, T)
+
+    # Build result DataFrame
+    code_to_idx = {c: i for i, c in enumerate(codes)}
+    date_to_col = {d: j for j, d in enumerate(dates)}
+
+    def _lookup_beta(code_series, date_series):
+        result = np.full(len(code_series), np.nan)
+        for k in range(len(code_series)):
+            ri = code_to_idx.get(code_series[k])
+            cj = date_to_col.get(date_series[k])
+            if ri is not None and cj is not None:
+                result[k] = beta_batch[ri, cj]
+        return result
 
     df_sorted = df.sort(["code", "date"])
-    enhanced = df_sorted.join(mkt, on="date", how="left")
+    code_arr = df_sorted["code"].to_numpy()
+    date_arr = df_sorted["date"].to_numpy()
+    beta_vals = _lookup_beta(code_arr, date_arr)
 
-    result_parts = []
-    for code in enhanced["code"].unique():
-        stock = enhanced.filter(pl.col("code") == code).sort("date")
-        sr = stock["daily_return"].to_numpy()
-        mr = stock["_mkt_ret"].to_numpy()
-        beta_arr = _rolling_ewma_regression(sr, mr, window, half_life)
-        result_parts.append(
-            stock.with_columns(pl.Series("BETA", beta_arr, dtype=pl.Float64))
-        )
-
-    out = pl.concat(result_parts)
-    return out.drop("_mkt_ret")
+    return df_sorted.with_columns(pl.Series("BETA", beta_vals, dtype=pl.Float64))
 
 
 # ---------------------------------------------------------------------------
@@ -233,37 +397,70 @@ def compute_beta(
 # ---------------------------------------------------------------------------
 
 
-def _rolling_rstr(
-    log_excess_ret: np.ndarray,
-    T: int = 504,
-    L: int = 21,
-    half_life: int = 126,
+@njit(cache=True)
+def _rolling_rstr_numba(
+    log_excess_ret: np.ndarray, total: int, skip: int, weights: np.ndarray,
 ) -> np.ndarray:
-    """Compute RSTR (relative strength) for a single stock.
-
-    RSTR = sum_{s = t-T-L+1}^{t-L} w_s * log_excess_ret_s
-
-    Skips the most recent *L* days (short-term reversal) and uses the preceding
-    *T* days with EWMA weights (half-life *half_life*).
-    """
-    total = T + L
+    """Numba JIT: RSTR computation for a single stock."""
     n = len(log_excess_ret)
     rstr = np.full(n, np.nan)
     if n < total:
         return rstr
 
-    weights = _ewma_weights(T, half_life)
-
+    T = total - skip  # lookback period (e.g. 504)
     for t in range(total - 1, n):
-        r_slice = log_excess_ret[t - total + 1 : t - L + 1]
+        r_slice = log_excess_ret[t - total + 1 : t - skip + 1]
         valid = ~np.isnan(r_slice)
         if valid.sum() < T // 2:
             continue
 
         r_v = r_slice[valid]
         w = weights[valid]
-        w /= w.sum()
-        rstr[t] = np.sum(w * r_v)
+        w_sum = 0.0
+        for i_w in range(len(w)):
+            w_sum += w[i_w]
+        w = w / w_sum
+
+        s = 0.0
+        for i_w in range(len(w)):
+            s += w[i_w] * r_v[i_w]
+        rstr[t] = s
+
+    return rstr
+
+
+@njit(cache=True)
+def _rstr_latest(
+    log_excess_matrix: np.ndarray, total: int = 525, skip: int = 21,
+    half_life: int = 126,
+) -> np.ndarray:
+    """Compute RSTR at latest date only for ALL stocks. Returns (N,) array."""
+    N, T_len = log_excess_matrix.shape
+    T_lookback = total - skip  # 504
+    rstr = np.full(N, np.nan)
+
+    weights = np.empty(T_lookback, dtype=np.float64)
+    delta = 0.5 ** (1.0 / half_life)
+    for k in range(T_lookback):
+        weights[k] = delta ** (T_lookback - 1 - k)
+
+    # Only the last window
+    r_slice = log_excess_matrix[:, T_len - total:T_len - skip]
+    valid = ~np.isnan(r_slice)
+    for i in range(N):
+        v = valid[i]
+        if v.sum() < T_lookback // 2:
+            continue
+        r_v = r_slice[i][v]
+        w = weights[v]
+        w_sum = 0.0
+        for i_w in range(len(w)):
+            w_sum += w[i_w]
+        w = w / w_sum
+        s = 0.0
+        for i_w in range(len(w)):
+            s += w[i_w] * r_v[i_w]
+        rstr[i] = s
 
     return rstr
 
@@ -277,63 +474,30 @@ def compute_momentum(
 ) -> pl.DataFrame:
     """MOMENTUM factor (RSTR): EWMA-weighted excess log-return sum.
 
-    For each stock at each date, computes:
-
-        RSTR = sum_{s = t-T-L+1}^{t-L} w_s * [ln(1+r_s) - ln(1+R_s)]
-
-    where *w_s* are EWMA weights (half-life *half_life*).
-
-    Parameters
-    ----------
-    df : pl.DataFrame
-        Must contain ``code``, ``date``, ``daily_return``.
-    market_returns : pl.DataFrame
-        Market return series (cap-weighted).
-    T : int
-        Look-back window (default 504).
-    L : int
-        Skip window for short-term reversal (default 21).
-    half_life : int
-        EWMA half-life (default 126).
-
-    Returns
-    -------
-    pl.DataFrame
-        Same as *df* with an ``RSTR`` column added.
+    Optimised: pivots returns to (N, T) numpy, uses Numba JIT batch compute.
     """
-    # Prepare market returns
-    mkt = market_returns.sort("date")
-    mkt_col = [c for c in mkt.columns if c != "date"][0]
-    mkt = mkt.rename({mkt_col: "_mkt_ret"}).select(["date", "_mkt_ret"])
+    ret_matrix, codes, dates = _pivot_returns(df)
+    mkt_ret = _pivot_market_returns(market_returns, dates)
 
+    # Log excess returns: ln(1+r) - ln(1+R)
+    log_excess = np.log1p(ret_matrix) - np.log1p(mkt_ret[np.newaxis, :])  # (N, T)
+    total = T + L  # 525
+
+    rstr_batch = _rstr_batch(log_excess, total=total, skip=L, half_life=half_life)
+
+    code_to_idx = {c: i for i, c in enumerate(codes)}
+    date_to_col = {d: j for j, d in enumerate(dates)}
     df_sorted = df.sort(["code", "date"])
-    enhanced = df_sorted.join(mkt, on="date", how="left")
+    code_arr = df_sorted["code"].to_numpy()
+    date_arr = df_sorted["date"].to_numpy()
+    rstr_vals = np.full(len(code_arr), np.nan)
+    for k in range(len(code_arr)):
+        ri = code_to_idx.get(code_arr[k])
+        cj = date_to_col.get(date_arr[k])
+        if ri is not None and cj is not None:
+            rstr_vals[k] = rstr_batch[ri, cj]
 
-    # Compute log excess returns
-    enhanced = enhanced.with_columns(
-        (
-            pl.col("daily_return").map_batches(
-                lambda s: np.log1p(s.to_numpy()),
-                return_dtype=pl.Float64,
-            )
-            - pl.col("_mkt_ret").map_batches(
-                lambda s: np.log1p(s.to_numpy()),
-                return_dtype=pl.Float64,
-            )
-        ).alias("_log_excess")
-    )
-
-    result_parts = []
-    for code in enhanced["code"].unique():
-        stock = enhanced.filter(pl.col("code") == code).sort("date")
-        lex = stock["_log_excess"].to_numpy()
-        rstr_arr = _rolling_rstr(lex, T=T, L=L, half_life=half_life)
-        result_parts.append(
-            stock.with_columns(pl.Series("RSTR", rstr_arr, dtype=pl.Float64))
-        )
-
-    out = pl.concat(result_parts).drop("_log_excess", "_mkt_ret")
-    return out
+    return df_sorted.with_columns(pl.Series("RSTR", rstr_vals, dtype=pl.Float64))
 
 
 # ---------------------------------------------------------------------------
@@ -348,58 +512,24 @@ def compute_dastd(
 ) -> pl.DataFrame:
     """DASTD: EWMA daily return volatility over trailing *window* days.
 
-    Parameters
-    ----------
-    df : pl.DataFrame
-        Must contain ``code``, ``date``, ``daily_return``.
-    window : int
-        Trailing window (default 252).
-    half_life : int
-        EWMA half-life (default 42).
-
-    Returns
-    -------
-    pl.DataFrame
-        Same as *df* with a ``DASTD`` column added.
+    Optimised: pivots returns to (N, T) numpy, uses Numba JIT batch compute.
     """
-    result_parts = []
-    for code in df["code"].unique():
-        stock = df.filter(pl.col("code") == code).sort("date")
-        ret = stock["daily_return"].to_numpy()
-        dastd = _rolling_ewma_vol(ret, window, half_life)
-        result_parts.append(
-            stock.with_columns(pl.Series("DASTD", dastd, dtype=pl.Float64))
-        )
-    return pl.concat(result_parts)
+    ret_matrix, codes, dates = _pivot_returns(df)
+    dastd_batch = _dastd_batch(ret_matrix, window, half_life)  # (N, T)
 
+    code_to_idx = {c: i for i, c in enumerate(codes)}
+    date_to_col = {d: j for j, d in enumerate(dates)}
+    df_sorted = df.sort(["code", "date"])
+    code_arr = df_sorted["code"].to_numpy()
+    date_arr = df_sorted["date"].to_numpy()
+    vals = np.full(len(code_arr), np.nan)
+    for k in range(len(code_arr)):
+        ri = code_to_idx.get(code_arr[k])
+        cj = date_to_col.get(date_arr[k])
+        if ri is not None and cj is not None:
+            vals[k] = dastd_batch[ri, cj]
 
-def _rolling_ewma_vol(
-    returns: np.ndarray,
-    window: int,
-    half_life: int,
-) -> np.ndarray:
-    """Rolling EWMA volatility over a trailing window."""
-    T = len(returns)
-    vol = np.full(T, np.nan)
-    if T < window:
-        return vol
-
-    lam = 0.5 ** (1.0 / half_life)
-
-    for t in range(window - 1, T):
-        r_slice = returns[t - window + 1 : t + 1]
-        valid = ~np.isnan(r_slice)
-        if valid.sum() < 20:
-            continue
-        r_v = r_slice[valid]
-        # EWMA recursion on the window
-        var = np.empty(len(r_v))
-        var[0] = r_v[0] ** 2
-        for j in range(1, len(r_v)):
-            var[j] = lam * var[j - 1] + (1.0 - lam) * r_v[j] ** 2
-        vol[t] = np.sqrt(max(var[-1], 0.0))
-
-    return vol
+    return df_sorted.with_columns(pl.Series("DASTD", vals, dtype=pl.Float64))
 
 
 def compute_cmra(
@@ -408,33 +538,193 @@ def compute_cmra(
 ) -> pl.DataFrame:
     """CMRA: cumulative range of monthly cumulative log returns.
 
-    For each stock, splits the trailing *n_months* into calendar months,
-    computes the cumulative log return within each month, then:
-
-        CMRA = max(R_1, ..., R_12) - min(R_1, ..., R_12)
-
-    Parameters
-    ----------
-    df : pl.DataFrame
-        Must contain ``code``, ``date``, ``daily_return``.
-    n_months : int
-        Number of trailing months (default 12).
-
-    Returns
-    -------
-    pl.DataFrame
-        Same as *df* with a ``CMRA`` column added.
+    Optimised: pivots returns to (N, T) numpy, processes all stocks via Numba.
     """
-    result_parts = []
-    for code in df["code"].unique():
-        stock = df.filter(pl.col("code") == code).sort("date")
-        ret = stock["daily_return"].to_numpy()
-        dates = stock["date"].to_list()
-        cmra = _compute_cmra_series(ret, dates, n_months)
-        result_parts.append(
-            stock.with_columns(pl.Series("CMRA", cmra, dtype=pl.Float64))
-        )
-    return pl.concat(result_parts)
+    ret_matrix, codes, dates = _pivot_returns(df)
+
+    # Pre-compute (year, month) for each date index
+    ym_pairs = []
+    for d in dates:
+        parts = d.split("-")
+        ym_pairs.append((int(parts[0]), int(parts[1])))
+
+    unique_ym = sorted(set(ym_pairs))
+    ym_to_idx = {ym: i for i, ym in enumerate(unique_ym)}
+
+    # Map each date to its year-month index
+    date_ym_idx = np.array([ym_to_idx[ym] for ym in ym_pairs], dtype=np.int32)
+
+    cmra_batch = _cmra_legacy(ret_matrix, date_ym_idx, len(unique_ym), n_months)
+
+    code_to_idx = {c: i for i, c in enumerate(codes)}
+    date_to_col = {d: j for j, d in enumerate(dates)}
+    df_sorted = df.sort(["code", "date"])
+    code_arr = df_sorted["code"].to_numpy()
+    date_arr = df_sorted["date"].to_numpy()
+    vals = np.full(len(code_arr), np.nan)
+    for k in range(len(code_arr)):
+        ri = code_to_idx.get(code_arr[k])
+        cj = date_to_col.get(date_arr[k])
+        if ri is not None and cj is not None:
+            vals[k] = cmra_batch[ri, cj]
+
+    return df_sorted.with_columns(pl.Series("CMRA", vals, dtype=pl.Float64))
+
+
+@njit(cache=True)
+def _cmra_latest(
+    ret_matrix: np.ndarray, date_ym_idx: np.ndarray, n_ym: int, n_months: int,
+) -> np.ndarray:
+    """Compute CMRA at latest date only for ALL stocks. Returns (N,) array."""
+    N, T = ret_matrix.shape
+    cmra = np.full(N, np.nan)
+
+    for i in range(N):
+        monthly_logret = np.full(n_ym, np.nan)
+        for ym in range(n_ym):
+            mask = date_ym_idx == ym
+            n_in_month = np.sum(mask)
+            if n_in_month == 0:
+                continue
+            s = 0.0
+            for t in range(T):
+                if mask[t] and not np.isnan(ret_matrix[i, t]):
+                    s += np.log1p(ret_matrix[i, t])
+            monthly_logret[ym] = s
+
+        current = date_ym_idx[-1]
+        if current >= n_months - 1:
+            start = current - n_months + 1
+            vals = monthly_logret[start:current + 1]
+            valid = vals[~np.isnan(vals)]
+            if len(valid) >= n_months // 2:
+                cumulative = np.cumsum(valid[::-1])
+                cmra[i] = np.max(cumulative) - np.min(cumulative)
+
+    return cmra
+
+
+@njit(cache=True)
+def _cmra_batch_point_in_time(
+    ret_matrix: np.ndarray,
+    date_ym_idx: np.ndarray,
+    n_months: int,
+) -> np.ndarray:
+    """Compute daily CMRA panels without using later days in the same month."""
+    N, T = ret_matrix.shape
+    n_ym = int(date_ym_idx[-1]) + 1
+    result = np.full((N, T), np.nan)
+    for stock in range(N):
+        monthly = np.zeros(n_ym)
+        counts = np.zeros(n_ym, dtype=np.int64)
+        for t in range(T):
+            month = date_ym_idx[t]
+            value = ret_matrix[stock, t]
+            if np.isfinite(value):
+                monthly[month] += np.log1p(value)
+                counts[month] += 1
+            if month < n_months - 1:
+                continue
+            cumulative = 0.0
+            minimum = 0.0
+            maximum = 0.0
+            valid_months = 0
+            for offset in range(n_months):
+                current = month - offset
+                if counts[current] > 0:
+                    cumulative += monthly[current]
+                    if cumulative < minimum:
+                        minimum = cumulative
+                    if cumulative > maximum:
+                        maximum = cumulative
+                    valid_months += 1
+            if valid_months >= n_months // 2:
+                result[stock, t] = maximum - minimum
+    return result
+
+
+def _beta_batch(ret_matrix, mkt_ret, window, half_life):
+    """Legacy (N, T) BETA — used by compute_beta for backward compat."""
+    N, T = ret_matrix.shape
+    beta = np.full((N, T), np.nan)
+    if T >= window:
+        weights = np.empty(window, dtype=np.float64)
+        delta = 0.5 ** (1.0 / half_life)
+        for k in range(window):
+            weights[k] = delta ** (window - 1 - k)
+        for i in range(N):
+            beta[i] = _rolling_beta_numba(ret_matrix[i], mkt_ret, window, weights)
+    return beta
+
+
+def _dastd_batch(ret_matrix, window, half_life):
+    """Legacy (N, T) DASTD — used by compute_dastd for backward compat."""
+    N, T = ret_matrix.shape
+    lam = 0.5 ** (1.0 / half_life)
+    dastd = np.full((N, T), np.nan)
+    if T >= window:
+        for i in range(N):
+            dastd[i] = _rolling_ewma_vol_numba(ret_matrix[i], window, lam)
+    return dastd
+
+
+def _hsigma_batch(ret_matrix, mkt_ret, window, half_life):
+    """Legacy (N, T) HSIGMA — used by compute_hsigma for backward compat."""
+    N, T = ret_matrix.shape
+    hsigma = np.full((N, T), np.nan)
+    if T >= window:
+        weights = np.empty(window, dtype=np.float64)
+        delta = 0.5 ** (1.0 / half_life)
+        for k in range(window):
+            weights[k] = delta ** (window - 1 - k)
+        for i in range(N):
+            hsigma[i] = _rolling_hsigma_numba(ret_matrix[i], mkt_ret, window, half_life, weights)
+    return hsigma
+
+
+def _rstr_batch(log_excess_matrix, total=525, skip=21, half_life=126):
+    """Legacy (N, T) RSTR — used by compute_momentum for backward compat."""
+    N, T_len = log_excess_matrix.shape
+    T_lookback = total - skip
+    rstr = np.full((N, T_len), np.nan)
+    weights = np.empty(T_lookback, dtype=np.float64)
+    delta = 0.5 ** (1.0 / half_life)
+    for k in range(T_lookback):
+        weights[k] = delta ** (T_lookback - 1 - k)
+    for i in range(N):
+        rstr[i] = _rolling_rstr_numba(log_excess_matrix[i], total, skip, weights)
+    return rstr
+
+
+def _cmra_legacy(
+    ret_matrix, date_ym_idx, n_ym, n_months,
+) -> np.ndarray:
+    """Full (N, T) CMRA — used by compute_cmra for backward compat tests."""
+    N, T = ret_matrix.shape
+    cmra = np.full((N, T), np.nan)
+    for i in range(N):
+        monthly_logret = np.full(n_ym, np.nan)
+        for ym in range(n_ym):
+            mask = date_ym_idx == ym
+            n_in_month = np.sum(mask)
+            if n_in_month == 0:
+                continue
+            s = 0.0
+            for t in range(T):
+                if mask[t] and not np.isnan(ret_matrix[i, t]):
+                    s += np.log1p(ret_matrix[i, t])
+            monthly_logret[ym] = s
+        for t in range(T):
+            current = date_ym_idx[t]
+            if current < n_months - 1:
+                continue
+            start = current - n_months + 1
+            vals = monthly_logret[start:current + 1]
+            valid = vals[~np.isnan(vals)]
+            if len(valid) >= n_months // 2:
+                cumulative = np.cumsum(valid[::-1])
+                cmra[i, t] = np.max(cumulative) - np.min(cumulative)
+    return cmra
 
 
 def _compute_cmra_series(
@@ -485,7 +775,8 @@ def _compute_cmra_series(
         valid_vals = [v for v in monthly_vals if not np.isnan(v)]
 
         if len(valid_vals) >= n_months // 2:
-            cmra[t] = max(valid_vals) - min(valid_vals)
+            cumulative = np.cumsum(np.asarray(valid_vals)[::-1])
+            cmra[t] = np.max(cumulative) - np.min(cumulative)
 
     return cmra
 
@@ -498,41 +789,26 @@ def compute_hsigma(
 ) -> pl.DataFrame:
     """HSIGMA: residual volatility from the Beta regression.
 
-    Parameters
-    ----------
-    df : pl.DataFrame
-        Must contain ``code``, ``date``, ``daily_return``.
-    market_returns : pl.DataFrame
-        Market return series.
-    window : int
-        Trailing window (default 252).
-    half_life : int
-        EWMA half-life (default 63).
-
-    Returns
-    -------
-    pl.DataFrame
-        Same as *df* with an ``HSIGMA`` column added.
+    Optimised: pivots returns to (N, T) numpy, uses Numba JIT batch compute.
     """
-    mkt = market_returns.sort("date")
-    mkt_col = [c for c in mkt.columns if c != "date"][0]
-    mkt = mkt.rename({mkt_col: "_mkt_ret"}).select(["date", "_mkt_ret"])
+    ret_matrix, codes, dates = _pivot_returns(df)
+    mkt_ret = _pivot_market_returns(market_returns, dates)
 
+    hsigma_batch = _hsigma_batch(ret_matrix, mkt_ret, window, half_life)
+
+    code_to_idx = {c: i for i, c in enumerate(codes)}
+    date_to_col = {d: j for j, d in enumerate(dates)}
     df_sorted = df.sort(["code", "date"])
-    enhanced = df_sorted.join(mkt, on="date", how="left")
+    code_arr = df_sorted["code"].to_numpy()
+    date_arr = df_sorted["date"].to_numpy()
+    vals = np.full(len(code_arr), np.nan)
+    for k in range(len(code_arr)):
+        ri = code_to_idx.get(code_arr[k])
+        cj = date_to_col.get(date_arr[k])
+        if ri is not None and cj is not None:
+            vals[k] = hsigma_batch[ri, cj]
 
-    result_parts = []
-    for code in enhanced["code"].unique():
-        stock = enhanced.filter(pl.col("code") == code).sort("date")
-        sr = stock["daily_return"].to_numpy()
-        mr = stock["_mkt_ret"].to_numpy()
-        hsigma_arr = _rolling_residual_vol(sr, mr, window, half_life)
-        result_parts.append(
-            stock.with_columns(pl.Series("HSIGMA", hsigma_arr, dtype=pl.Float64))
-        )
-
-    out = pl.concat(result_parts)
-    return out.drop("_mkt_ret")
+    return df_sorted.with_columns(pl.Series("HSIGMA", vals, dtype=pl.Float64))
 
 
 def compute_residual_volatility(
@@ -716,7 +992,10 @@ def compute_earnings_yield(
 
 
 def compute_growth(fundamental_df: pl.DataFrame) -> pl.DataFrame:
-    """GROWTH factor: 0.65 * SGRO + 0.35 * EGRO.
+    """GROWTH factor using CNE5 historical descriptor weights.
+
+    Without analyst-forecast descriptors, renormalize SGRO/EGRO from the
+    published 0.47/0.24 weights to 0.47/0.71 and 0.24/0.71.
 
     SGRO: Sales growth -- slope of revenue regressed on time / mean(revenue)
     EGRO: Earnings growth -- slope of net income regressed on time / mean(net income)
@@ -756,7 +1035,7 @@ def compute_growth(fundamental_df: pl.DataFrame) -> pl.DataFrame:
         ni_slope = np.polyfit(x, net_income, 1)[0]
         egro = ni_slope / np.mean(net_income)
 
-        growth = 0.65 * sgro + 0.35 * egro
+        growth = (0.47 / 0.71) * sgro + (0.24 / 0.71) * egro
         results.append(pl.DataFrame({"code": [code], "GROWTH": [growth]}))
 
     if not results:
@@ -833,7 +1112,8 @@ def compute_liquidity(df: pl.DataFrame) -> pl.DataFrame:
     Parameters
     ----------
     df : pl.DataFrame
-        Must contain ``code``, ``date``, ``turn``.
+        Must contain ``code`` and ``date``, plus either ``volume`` and
+        ``total_shares`` or a precomputed ``turn`` ratio.
 
     Returns
     -------
@@ -843,7 +1123,21 @@ def compute_liquidity(df: pl.DataFrame) -> pl.DataFrame:
     result_parts = []
     for code in df["code"].unique():
         stock = df.filter(pl.col("code") == code).sort("date")
-        turn = stock["turn"].to_numpy()
+        if {"volume", "total_shares"}.issubset(stock.columns):
+            volume = stock["volume"].to_numpy()
+            shares = stock["total_shares"].to_numpy()
+            turn = np.divide(
+                volume,
+                shares,
+                out=np.full(len(stock), np.nan, dtype=np.float64),
+                where=np.isfinite(shares) & (shares > 0),
+            )
+        elif "turn" in stock.columns:
+            turn = stock["turn"].to_numpy()
+        else:
+            raise ValueError(
+                "liquidity requires volume/total_shares or a turn column"
+            )
         dates = stock["date"].to_list()
         liquidity = _compute_liquidity_series(turn, dates)
         result_parts.append(
@@ -856,8 +1150,6 @@ def _compute_liquidity_series(turn: np.ndarray, dates: list[str]) -> np.ndarray:
     """Compute LIQUIDITY for each date."""
     T = len(turn)
     liq = np.full(T, np.nan)
-    if T < 252:
-        return liq
 
     ym_pairs = []
     for d in dates:
@@ -911,11 +1203,121 @@ def _compute_liquidity_series(turn: np.ndarray, dates: list[str]) -> np.ndarray:
             w_stoa = 0.30 if not np.isnan(stoa) else 0.0
             w_total = w_stom + w_stoq + w_stoa
             if w_total > 0:
-                liq[t] = (
-                    w_stom * stom_val + w_stoq * stoq + w_stoa * stoa
-                ) / w_total
+                weighted_sum = 0.0
+                if w_stom > 0:
+                    weighted_sum += w_stom * stom_val
+                if w_stoq > 0:
+                    weighted_sum += w_stoq * stoq
+                if w_stoa > 0:
+                    weighted_sum += w_stoa * stoa
+                liq[t] = weighted_sum / w_total
 
     return liq
+
+
+@njit(cache=True)
+def _liquidity_batch_point_in_time(
+    turnover: np.ndarray,
+    date_ym_idx: np.ndarray,
+) -> np.ndarray:
+    """Compute daily Liquidity panels without using future monthly turnover."""
+    N, T = turnover.shape
+    n_ym = int(date_ym_idx[-1]) + 1
+    result = np.full((N, T), np.nan)
+    for stock in range(N):
+        monthly_sum = np.zeros(n_ym)
+        monthly_count = np.zeros(n_ym, dtype=np.int64)
+        for t in range(T):
+            month = date_ym_idx[t]
+            value = turnover[stock, t]
+            if np.isfinite(value):
+                monthly_sum[month] += value
+                monthly_count[month] += 1
+            stom = np.nan
+            if t >= 20:
+                total = 0.0
+                valid_days = 0
+                for day in range(t - 20, t + 1):
+                    daily = turnover[stock, day]
+                    if np.isfinite(daily):
+                        total += daily
+                        valid_days += 1
+                if valid_days > 0 and total > 1e-12:
+                    stom = np.log(total)
+            stoq = np.nan
+            if month >= 2:
+                average = 0.0
+                valid_months = 0
+                for current in range(month - 2, month + 1):
+                    if monthly_count[current] > 0:
+                        average += monthly_sum[current] / monthly_count[current]
+                        valid_months += 1
+                if valid_months > 0:
+                    average /= valid_months
+                    if average > 1e-12:
+                        stoq = np.log(average * 21.0)
+            stoa = np.nan
+            if month >= 11:
+                average = 0.0
+                valid_months = 0
+                for current in range(month - 11, month + 1):
+                    if monthly_count[current] > 0:
+                        average += monthly_sum[current] / monthly_count[current]
+                        valid_months += 1
+                if valid_months > 0:
+                    average /= valid_months
+                    if average > 1e-12:
+                        stoa = np.log(average * 21.0)
+            weighted = 0.0
+            weight = 0.0
+            if np.isfinite(stom):
+                weighted += 0.35 * stom; weight += 0.35
+            if np.isfinite(stoq):
+                weighted += 0.35 * stoq; weight += 0.35
+            if np.isfinite(stoa):
+                weighted += 0.30 * stoa; weight += 0.30
+            if weight > 0:
+                result[stock, t] = weighted / weight
+    return result
+
+
+@njit(cache=True)
+def _amihud_liquidity_batch_point_in_time(
+    returns: np.ndarray,
+    amounts: np.ndarray,
+) -> np.ndarray:
+    """Compute trailing amount-based liquidity without future observations."""
+    n_stocks, n_dates = returns.shape
+    result = np.full((n_stocks, n_dates), np.nan)
+    horizons = (21, 63, 252)
+    weights = (0.35, 0.35, 0.30)
+    for stock in range(n_stocks):
+        for date_index in range(n_dates):
+            combined = 0.0
+            used_weight = 0.0
+            for horizon_index in range(3):
+                horizon = horizons[horizon_index]
+                start = max(0, date_index - horizon + 1)
+                values = np.empty(horizon)
+                count = 0
+                for day in range(start, date_index + 1):
+                    daily_return = returns[stock, day]
+                    amount = amounts[stock, day]
+                    if (
+                        np.isfinite(daily_return)
+                        and np.isfinite(amount)
+                        and amount > 0.0
+                    ):
+                        values[count] = abs(daily_return) / amount
+                        count += 1
+                if count >= min(10, horizon):
+                    weight = weights[horizon_index]
+                    liquidity = -np.log(np.median(values[:count]) + 1e-18)
+                    combined += weight * liquidity
+                    used_weight += weight
+            if used_weight > 0.0:
+                result[stock, date_index] = combined / used_weight
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1070,6 +1472,33 @@ def _compute_market_returns(price_df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def build_industry_dummy_matrix(
+    codes: list[str], industry_df: pl.DataFrame,
+) -> np.ndarray:
+    """Build industry dummies in the public CNE5 factor-name order."""
+    from covariance_engine.pipeline import INDUSTRY_FACTOR_NAMES
+
+    observed = set(industry_df["industry"].unique().to_list())
+    expected = set(INDUSTRY_FACTOR_NAMES)
+    if not observed.issubset(expected):
+        raise ValueError(
+            "industry universe does not match the 31 public factors; "
+            f"extra={sorted(observed - expected)}"
+        )
+    industry_by_code = dict(zip(
+        industry_df["code"].to_list(), industry_df["industry"].to_list()
+    ))
+    column_by_name = {
+        name: index for index, name in enumerate(INDUSTRY_FACTOR_NAMES)
+    }
+    matrix = np.zeros((len(codes), len(INDUSTRY_FACTOR_NAMES)), dtype=float)
+    for row, code in enumerate(codes):
+        name = industry_by_code.get(code)
+        if name is not None:
+            matrix[row, column_by_name[name]] = 1.0
+    return matrix
+
+
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
@@ -1089,152 +1518,356 @@ _STYLE_FACTOR_NAMES: list[str] = [
 ]
 
 
+def finalize_style_exposures(
+    X: np.ndarray,
+    market_caps: np.ndarray,
+    first_style: int,
+) -> np.ndarray:
+    """Winsorize and enforce final CNE5 cross-sectional normalization."""
+    result = np.asarray(X, dtype=np.float64).copy()
+    caps = np.asarray(market_caps, dtype=np.float64)
+    valid_caps = np.isfinite(caps) & (caps > 0)
+
+    for k in range(first_style, result.shape[1]):
+        col = result[:, k]
+        valid = np.isfinite(col) & valid_caps
+        if valid.sum() < 2:
+            result[:, k] = 0.0
+            continue
+
+        def _normalize(values: np.ndarray) -> np.ndarray:
+            normalized = values.copy()
+            weighted_mean = np.average(values[valid], weights=caps[valid])
+            normalized[valid] = values[valid] - weighted_mean
+            ew_std = np.std(normalized[valid])
+            if ew_std <= 1e-12:
+                return np.zeros_like(values)
+            normalized[valid] /= ew_std
+            normalized[~valid] = np.nan
+            return normalized
+
+        col = _normalize(col)
+        col[valid] = winsorize_by_std(col[valid], n_std=3.0)
+        result[:, k] = _normalize(col)
+
+    return result
+
+
+def _compute_growth_from_history(
+    history: pl.DataFrame,
+    codes: list[str],
+    exposure_date: str,
+) -> np.ndarray:
+    """Compute five-year historical Growth using only reports available then."""
+    result = np.full(len(codes), np.nan, dtype=np.float64)
+    available = history.filter(pl.col("available_date") <= exposure_date)
+    for index, code in enumerate(codes):
+        stock = available.filter(pl.col("code") == code).sort("year").tail(5)
+        if len(stock) < 5:
+            continue
+        revenue = stock["revenue"].to_numpy().astype(float)
+        earnings = stock["net_income"].to_numpy().astype(float)
+        if not (np.isfinite(revenue).all() and np.isfinite(earnings).all()):
+            continue
+        x = np.arange(5, dtype=float)
+        revenue_mean = np.mean(revenue)
+        earnings_mean = np.mean(earnings)
+        if abs(revenue_mean) <= 1e-12 or abs(earnings_mean) <= 1e-12:
+            continue
+        sgro = np.polyfit(x, revenue, 1)[0] / revenue_mean
+        egro = np.polyfit(x, earnings, 1)[0] / earnings_mean
+        result[index] = (0.47 / 0.71) * sgro + (0.24 / 0.71) * egro
+    return result
+
+
+def _compute_liquidity_latest(
+    price_df: pl.DataFrame,
+    total_shares: pl.DataFrame,
+    codes: list[str],
+    exposure_date: str,
+) -> np.ndarray:
+    """Compute latest Liquidity with point-in-time total-share observations."""
+    result = np.full(len(codes), np.nan, dtype=np.float64)
+    dated_shares = "date" in total_shares.columns
+    for index, code in enumerate(codes):
+        stock = price_df.filter(
+            (pl.col("code") == code) & (pl.col("date") <= exposure_date)
+        ).sort("date")
+        share_rows = total_shares.filter(pl.col("code") == code)
+        if stock.is_empty() or share_rows.is_empty():
+            continue
+        dates = stock["date"].to_list()
+        if dated_shares:
+            share_rows = share_rows.filter(pl.col("date") <= exposure_date).sort("date")
+            if share_rows.is_empty():
+                continue
+            share_dates = np.asarray(share_rows["date"].to_list())
+            share_values = share_rows["total_shares"].to_numpy().astype(float)
+            positions = np.searchsorted(share_dates, np.asarray(dates), side="right") - 1
+            shares = np.full(len(dates), np.nan, dtype=float)
+            valid = positions >= 0
+            shares[valid] = share_values[positions[valid]]
+        else:
+            shares = np.full(len(dates), float(share_rows["total_shares"][-1]))
+        volume = stock["volume"].to_numpy().astype(float)
+        turnover = np.divide(
+            volume, shares, out=np.full(len(dates), np.nan),
+            where=np.isfinite(shares) & (shares > 0),
+        )
+        series = _compute_liquidity_series(turnover, dates)
+        if series.size:
+            result[index] = series[-1]
+    return result
+
+
 def compute_exposures(
     price_df: pl.DataFrame,
     fundamental_df: pl.DataFrame,
     industry_df: pl.DataFrame,
     market_returns: pl.DataFrame | None = None,
     config_path: str | None = None,
+    stock_codes: list[str] | None = None,
+    fundamental_history: pl.DataFrame | None = None,
+    total_shares: pl.DataFrame | None = None,
+    exposure_date: str | None = None,
+    _return_quality: bool = False,
 ) -> np.ndarray:
     """Compute the full (N, 42) exposure matrix.
 
-    Pipeline
-    --------
-    1. Compute all 10 style factor descriptors.
-    2. Compute industry dummy matrix.
-    3. Add Country factor (= 1.0 for all stocks).
-    4. Merge all columns into a single (N, 42) matrix.
-    5. Cap-weighted mean = 0, equal-weighted std = 1.
-    6. Orthogonalise: ResidualVol vs Beta+Size, Liquidity vs Size,
-       NLSIZE vs Size.
-    7. Winsorize at +/- 3 sigma.
-
-    Parameters
-    ----------
-    price_df : pl.DataFrame
-        Daily price data with ``daily_return``, ``总市值``.
-    fundamental_df : pl.DataFrame
-        Fundamental data (股东权益, 净利润, etc.).
-    industry_df : pl.DataFrame
-        Industry classification per stock (``code``, ``industry``).
-    market_returns : pl.DataFrame or None
-        Pre-computed market returns.  If ``None``, computed internally.
-    config_path : str or None
-        Not yet used; reserved for YAML configuration.
-
-    Returns
-    -------
-    np.ndarray
-        (N, 42) exposure matrix.  Column order:
-
-        ``[Country, Ind_1..Ind_31, Size, Beta, Momentum, ResVol,
-        NLSIZE, BTOP, EarnYield, Growth, Leverage, Liquidity]``.
+    Optimised: pivots returns once, computes all style factors via Numba
+    batch functions directly on (N, T) numpy matrix, assembles (N, 42)
+    without intermediate Polars conversions.
     """
-    # 1. Market returns ----------------------------------------------------
+    # ---- pre-compute shared data -----------------------------------------
     if market_returns is None:
         market_returns = _compute_market_returns(price_df)
 
-    # 2. Style factors (each returns the full DataFrame with extra columns) -
-    size_plus = compute_size(price_df)
-    beta_plus = compute_beta(price_df, market_returns)
-    momentum_plus = compute_momentum(price_df, market_returns)
-    resvol_plus = compute_residual_volatility(price_df, market_returns)
-    nlsize_plus = compute_nonlinear_size(price_df)
-    btop_plus = compute_book_to_price(price_df, fundamental_df)
-    ey_plus = compute_earnings_yield(price_df, fundamental_df)
+    ret_matrix, codes, dates = _pivot_returns(price_df)          # (N, T)
+    if stock_codes is not None:
+        if len(stock_codes) != len(codes) or set(stock_codes) != set(codes):
+            raise ValueError("stock_codes must match the price-data universe")
+        code_index = {code: i for i, code in enumerate(codes)}
+        ret_matrix = ret_matrix[[code_index[code] for code in stock_codes], :]
+        codes = list(stock_codes)
+    mkt_ret = _pivot_market_returns(market_returns, dates)       # (T,)
+    N, T = ret_matrix.shape
 
-    # Growth requires multi-year fundamental data (year, 营收, 净利润 columns).
-    # If the provided fundamental_df does not have these, produce NaN growth.
-    _GROWTH_COLS = {"year", "营收", "净利润"}
-    if _GROWTH_COLS.issubset(set(fundamental_df.columns)):
-        growth_plus = compute_growth(fundamental_df)
-    else:
-        codes_at_latest = (
-            price_df.filter(pl.col("date") == price_df["date"].max())
-            .select("code").unique()
-        )
-        growth_plus = codes_at_latest.with_columns(
-            pl.lit(np.float64(np.nan)).alias("GROWTH")
-        )
+    # Date indices
+    date_to_idx = {d: j for j, d in enumerate(dates)}
+    code_to_idx = {c: i for i, c in enumerate(codes)}
 
-    leverage_plus = compute_leverage(price_df, fundamental_df)
-    liq_plus = compute_liquidity(price_df)
-
-    # 3. Latest date -------------------------------------------------------
     latest_date = price_df["date"].max()
+    t_latest = date_to_idx[latest_date]
 
-    # 4. Build the merged per-stock factor DataFrame -----------------------
-    base = (
+    # Market cap at latest date
+    mcap_df = (
         price_df.filter(pl.col("date") == latest_date)
         .select("code", "总市值")
         .unique(subset=["code"])
     )
+    mcap_map = dict(zip(mcap_df["code"].to_list(), mcap_df["总市值"].to_list()))
+    mcap = np.array([mcap_map.get(c, np.nan) for c in codes], dtype=np.float64)
+    log_mcap = np.log(np.maximum(mcap, 1.0))
 
-    def _latest_of(df: pl.DataFrame, col: str) -> pl.DataFrame:
-        """Helper: filter *df* to latest date, keep code + *col*."""
-        return (
-            df.filter(pl.col("date") == latest_date)
-            .select("code", col)
-            .unique(subset=["code"])
+    # ---- style factors (parallel via threads — Numba releases GIL) ------
+    # RSTR: excess log-return over risk-free rate (rf≈0.008%/day ≈ 0, so ln(1+r_ft)→0)
+    log_excess = np.log1p(ret_matrix)
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_beta = ex.submit(_beta_latest, ret_matrix, mkt_ret, 252, 63)
+        f_rstr = ex.submit(_rstr_latest, log_excess, 525, 21, 126)
+        f_dastd = ex.submit(_dastd_latest, ret_matrix, 252, 42)
+        f_hsigma = ex.submit(_hsigma_latest, ret_matrix, mkt_ret, 252, 63)
+        beta = f_beta.result()
+        rstr = f_rstr.result()
+        dastd = f_dastd.result()
+        hsigma = f_hsigma.result()
+
+    # CMRA needs year-month mapping
+    ym_pairs = [(int(d[:4]), int(d[5:7])) for d in dates]
+    unique_ym = sorted(set(ym_pairs))
+    ym_to_idx_map = {ym: i for i, ym in enumerate(unique_ym)}
+    date_ym_idx_arr = np.array([ym_to_idx_map[ym] for ym in ym_pairs], dtype=np.int32)
+    cmra = _cmra_latest(ret_matrix, date_ym_idx_arr, len(unique_ym), 12)
+
+    # Z-score each sub-descriptor cross-sectionally
+    def _zscore(arr):
+        mu = np.nanmean(arr)
+        sd = np.nanstd(arr)
+        if sd > 1e-12:
+            return (arr - mu) / sd
+        return np.zeros_like(arr)
+
+    da = _zscore(dastd)
+    cm = _zscore(cmra)
+    hs = _zscore(hsigma)
+    resvol = 0.74 * da + 0.16 * cm + 0.10 * hs
+
+    # SIZE and NLSIZE
+    # NLSIZE per CNE5: cube of *standardised* Size (cap-weighted mean 0, ew std 1)
+    size = log_mcap.copy()
+    cap_w = mcap / np.nansum(mcap)
+    w_mean = np.nansum(cap_w * size)
+    ew_std = np.nanstd(size - w_mean)
+    nlsize = ((size - w_mean) / ew_std) ** 3 if ew_std > 1e-12 else np.zeros_like(size)
+
+    # BTOP, Earnings Yield, Leverage — from real fundamental data
+    fund_map = {}
+    for row in fundamental_df.iter_rows(named=True):
+        fund_map[row["code"]] = row
+
+    btop = np.full(N, np.nan)
+    cetop = np.full(N, np.nan)   # cash earnings to price
+    etop = np.full(N, np.nan)    # earnings to price
+    dtoa_arr = np.full(N, np.nan)
+    mlev_arr = np.full(N, np.nan)
+    blev_arr = np.full(N, np.nan)
+
+    for i, code in enumerate(codes):
+        f = fund_map.get(code)
+        if f is None:
+            continue
+        eq = f.get("股东权益", np.nan)
+        ni = f.get("净利润", np.nan)
+        ta = f.get("总资产", np.nan)
+        td = f.get("总负债", np.nan)
+        ld = f.get("长期借款", np.nan)
+        cf = f.get("经营活动现金流", np.nan)
+
+        m = mcap[i]
+        if np.isfinite(m) and m > 0:
+            # BTOP = latest book value / market cap
+            if np.isfinite(eq) and eq > 0:
+                btop[i] = eq / m
+            # CETOP = trailing 12-month operating cash flow / market cap
+            #     Using latest period as proxy (no trailing 12-month available)
+            if np.isfinite(cf):
+                cetop[i] = cf / m
+            # ETOP = trailing 12-month net profit / market cap
+            #     Using latest period as proxy
+            if np.isfinite(ni):
+                etop[i] = ni / m
+
+        if np.isfinite(ta) and ta > 0:
+            # DTOA = total liabilities / total assets
+            if np.isfinite(td):
+                dtoa_arr[i] = td / ta
+            # MLEV = (market cap + preferred_stock + long-term debt) / market cap
+            if np.isfinite(m) and m > 0:
+                ld_i = ld if np.isfinite(ld) else 0.0
+                mlev_arr[i] = (m + ld_i) / m
+            # BLEV = (equity + preferred_stock + long-term debt) / equity
+            if np.isfinite(eq) and eq > 0:
+                ld_i = ld if np.isfinite(ld) else 0.0
+                blev_arr[i] = (eq + ld_i) / eq
+
+    # Earnings Yield = 0.60 * CETOP + 0.40 * ETOP  (CNE5 simplified)
+    ey = np.where(
+        np.isfinite(cetop) & np.isfinite(etop),
+        0.60 * cetop + 0.40 * etop,
+        np.where(np.isfinite(etop), etop, cetop),  # fallback to whichever exists
+    )
+
+    # Leverage = 0.38 * MLEV + 0.35 * DTOA + 0.27 * BLEV
+    leverage = np.full(N, np.nan)
+    for i in range(N):
+        comps = []
+        wts = []
+        if np.isfinite(mlev_arr[i]):
+            comps.append(mlev_arr[i]); wts.append(0.38)
+        if np.isfinite(dtoa_arr[i]):
+            comps.append(dtoa_arr[i]); wts.append(0.35)
+        if np.isfinite(blev_arr[i]):
+            comps.append(blev_arr[i]); wts.append(0.27)
+        if comps:
+            w = np.array(wts) / sum(wts)
+            leverage[i] = sum(c * w for c, w in zip(comps, w))
+
+    # GROWTH — requires multi-year revenue/profit growth (not available from
+    # single-period AKShare abstract, would need 5 years of annual data)
+    growth = np.full(N, np.nan)
+    if fundamental_history is not None and exposure_date is not None:
+        growth = _compute_growth_from_history(
+            fundamental_history, codes, exposure_date
         )
 
-    merged = base
-
-    merged = merged.join(_latest_of(size_plus, "SIZE"), on="code", how="left")
-    merged = merged.join(_latest_of(beta_plus, "BETA"), on="code", how="left")
-    merged = merged.join(_latest_of(momentum_plus, "RSTR"), on="code", how="left")
-    merged = merged.join(_latest_of(resvol_plus, "RESVOL"), on="code", how="left")
-    merged = merged.join(_latest_of(nlsize_plus, "NLSIZE"), on="code", how="left")
-    merged = merged.join(_latest_of(btop_plus, "BTOP"), on="code", how="left")
-    merged = merged.join(
-        _latest_of(ey_plus, "EarningsYield"), on="code", how="left"
-    )
-    merged = merged.join(
-        growth_plus.select(["code", "GROWTH"]), on="code", how="left"
-    )
-    merged = merged.join(_latest_of(leverage_plus, "LEVERAGE"), on="code", how="left")
-    merged = merged.join(_latest_of(liq_plus, "LIQUIDITY"), on="code", how="left")
-
-    # Industry exposures
-    ind_exp = compute_industry_exposures(price_df, industry_df)
-    merged = merged.join(ind_exp, on="code", how="left")
-
-    # 5. Assemble the raw (N, 42) matrix ----------------------------------
-    N = len(merged)
-    industry_cols = sorted(
-        [c for c in merged.columns if c.startswith("Industry_")]
-    )
-    n_ind = len(industry_cols)
-
-    # Country (col 0)
-    X_parts = [np.ones((N, 1), dtype=np.float64)]
-
-    # Industry columns (cols 1..n_ind)
-    for col in industry_cols:
-        X_parts.append(
-            merged[col].to_numpy().reshape(-1, 1)
+    # LIQUIDITY — requires daily turnover data (not available from Sina K-line,
+    # would need SH/SZ exchange turnover data)
+    liquidity = np.full(N, np.nan)
+    if total_shares is not None and exposure_date is not None:
+        liquidity = _compute_liquidity_latest(
+            price_df, total_shares, codes, exposure_date
         )
 
-    # Style factors (cols n_ind+1 .. n_ind+10)
-    for col in _STYLE_FACTOR_NAMES:
-        X_parts.append(
-            merged[col].to_numpy().reshape(-1, 1)
+    # ---- industry dummies -----------------------------------------------
+    from covariance_engine.pipeline import INDUSTRY_FACTOR_NAMES
+    ind_list = list(INDUSTRY_FACTOR_NAMES)
+    ind_dummies = build_industry_dummy_matrix(codes, industry_df)
+
+    growth_source = np.full(N, "unavailable", dtype=object)
+    liquidity_source = np.full(N, "unavailable", dtype=object)
+    quality_rows = []
+    if exposure_date is not None:
+        from covariance_engine.exposure_history import (
+            coverage_status,
+            impute_factor,
+            size_buckets,
         )
 
-    X_raw = np.column_stack(X_parts)  # (N, 42)
+        industries = np.array(
+            [ind_code_map.get(code, "UNKNOWN") for code in codes], dtype=object
+        )
+        buckets = size_buckets(mcap)
+        for factor_name, raw_values in (
+            ("Growth", growth), ("Liquidity", liquidity),
+        ):
+            raw_mask = np.isfinite(raw_values)
+            raw_coverage = float(np.mean(raw_mask)) if N else 0.0
+            filled, sources = impute_factor(raw_values, industries, buckets)
+            if factor_name == "Growth":
+                growth = filled
+                growth_source = sources
+                growth_source[growth_source == "raw"] = "level_fallback"
+            else:
+                liquidity = filled
+                liquidity_source = sources
+                if total_shares is not None and "date" not in total_shares.columns:
+                    liquidity_source[liquidity_source == "raw"] = "estimated_shares"
+            quality_rows.append({
+                "date": exposure_date,
+                "factor": factor_name,
+                "raw_coverage": raw_coverage,
+                "imputation_rate": 1.0 - raw_coverage,
+                "status": coverage_status(raw_coverage),
+            })
 
-    # 6. Weights = sqrt(market cap) for regression weighting ---------------
-    mcap = merged["总市值"].to_numpy()
-    weights = np.sqrt(np.maximum(mcap, 0.0))
-    weights[~np.isfinite(weights)] = 0.0
+    # ---- assemble (N, 42) -----------------------------------------------
+    # Column order: Country + 31 Industry + 10 Style
+    country = np.ones(N, dtype=np.float64)
+    style_cols = np.column_stack([
+        size, beta, rstr, resvol, nlsize, btop, ey, growth, leverage, liquidity,
+    ])
 
-    # 7. Standardise: cap-weighted mean = 0, equal-weighted std = 1 --------
-    K = X_raw.shape[1]
-    w_sum = np.nansum(weights)
-    X_std = np.empty_like(X_raw)
+    X = np.column_stack([country, ind_dummies, style_cols])  # (N, 42)
+    n_ind = len(ind_list)
+
+    # ---- standardise + orthogonalise + winsorize -------------------------
+    cap_weights = np.where(
+        np.isfinite(mcap) & (mcap > 0), mcap, 0.0,
+    )
+    regression_weights = np.sqrt(cap_weights)
+    w_sum = np.nansum(cap_weights)
+
+    K = X.shape[1]
+    X_std = np.empty_like(X)
     for k in range(K):
-        col = X_raw[:, k]
-        w_mean = np.nansum(weights * col) / w_sum if w_sum > 0 else 0.0
+        if k <= n_ind:
+            # Country remains 1 and industries remain one-hot.  Their return
+            # identification is handled by the cap-weighted industry constraint.
+            X_std[:, k] = X[:, k]
+            continue
+        col = X[:, k]
+        w_mean = np.nansum(cap_weights * col) / w_sum if w_sum > 0 else 0.0
         centered = col - w_mean
         ew_std = np.nanstd(centered)
         if ew_std > 1e-12:
@@ -1267,25 +1900,77 @@ def compute_exposures(
     X_std[:, idx_resvol] = orthogonalize(
         X_std[:, idx_resvol],
         X_std[:, [idx_beta, idx_size]],
-        weights,
+        regression_weights,
     )
 
     # NonLinearSize orthogonal to Size
     X_std[:, idx_nlsize] = orthogonalize(
         X_std[:, idx_nlsize],
         X_std[:, [idx_size]],
-        weights,
+        regression_weights,
     )
 
     # Liquidity orthogonal to Size
     X_std[:, idx_liquidity] = orthogonalize(
         X_std[:, idx_liquidity],
         X_std[:, [idx_size]],
-        weights,
+        regression_weights,
     )
 
-    # 9. Winsorize +/- 3 sigma (column-wise) -------------------------------
-    for k in range(K):
-        X_std[:, k] = winsorize_by_std(X_std[:, k], n_std=3.0)
+    # 9. Winsorize and re-standardize after orthogonalization --------------
+    result = finalize_style_exposures(X_std, mcap, first_style=n_ind + 1)
+    if _return_quality:
+        return (
+            result,
+            mcap,
+            growth_source,
+            liquidity_source,
+            pl.DataFrame(quality_rows),
+            codes,
+        )
+    return result
 
-    return X_std
+
+def compute_exposures_with_quality(
+    *,
+    exposure_date: str,
+    price_df: pl.DataFrame,
+    fundamental_df: pl.DataFrame,
+    industry_df: pl.DataFrame,
+    fundamental_history: pl.DataFrame,
+    total_shares: pl.DataFrame,
+    market_returns: pl.DataFrame | None = None,
+    stock_codes: list[str] | None = None,
+):
+    """Compute one point-in-time cross section and its provenance metadata."""
+    from covariance_engine.exposure_history import ExposureDay
+
+    available_dates = sorted(
+        price_df.filter(pl.col("date") <= exposure_date)["date"].unique().to_list()
+    )
+    if not available_dates:
+        raise ValueError(f"no price observations on or before {exposure_date}")
+    first_required = available_dates[max(0, len(available_dates) - 525)]
+    prices_asof = price_df.filter(
+        (pl.col("date") >= first_required) & (pl.col("date") <= exposure_date)
+    )
+    result = compute_exposures(
+        prices_asof,
+        fundamental_df,
+        industry_df,
+        market_returns=market_returns,
+        stock_codes=stock_codes,
+        fundamental_history=fundamental_history,
+        total_shares=total_shares,
+        exposure_date=exposure_date,
+        _return_quality=True,
+    )
+    X, market_cap, growth_source, liquidity_source, quality, codes = result
+    return ExposureDay(
+        X=X,
+        codes=codes,
+        market_cap=market_cap,
+        growth_source=growth_source,
+        liquidity_source=liquidity_source,
+        quality=quality,
+    )

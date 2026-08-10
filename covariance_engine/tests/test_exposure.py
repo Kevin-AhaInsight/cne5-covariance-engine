@@ -6,6 +6,13 @@ import polars as pl
 import pytest
 
 from covariance_engine.exposure import (
+    build_industry_dummy_matrix,
+    _cmra_latest,
+    _cmra_batch_point_in_time,
+    _amihud_liquidity_batch_point_in_time,
+    _liquidity_batch_point_in_time,
+    _compute_liquidity_series,
+    _pivot_returns,
     compute_size,
     compute_beta,
     compute_momentum,
@@ -19,9 +26,11 @@ from covariance_engine.exposure import (
     compute_leverage,
     compute_liquidity,
     compute_industry_exposures,
+    finalize_style_exposures,
     orthogonalize,
     compute_exposures,
 )
+from covariance_engine.pipeline import INDUSTRY_FACTOR_NAMES
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -133,7 +142,7 @@ def annual_fundamental_df(codes):
 @pytest.fixture(scope="module")
 def industry_df(codes):
     """31 Shenwan industry names, 3 mapped to test stocks, 28 with dummy codes."""
-    industry_names = [f"SW_{i:03d}" for i in range(31)]
+    industry_names = list(INDUSTRY_FACTOR_NAMES)
     rows = []
     for i, code in enumerate(codes):
         rows.append({"code": code, "industry": industry_names[i]})
@@ -271,6 +280,16 @@ class TestResidualVolatility:
         cmra = last["CMRA"].to_numpy()
         assert np.isfinite(cmra[-1])
 
+    def test_cmra_uses_range_of_cumulative_monthly_returns(self):
+        monthly_log_returns = np.array([0.10, -0.20, 0.30])
+        returns = np.expm1(monthly_log_returns).reshape(1, -1)
+        month_index = np.array([0, 1, 2], dtype=np.int32)
+
+        result = _cmra_latest(returns, month_index, n_ym=3, n_months=3)
+
+        # Latest-backward cumulative returns are [0.30, 0.10, 0.20].
+        assert result[0] == pytest.approx(0.20)
+
     def test_compute_residual_volatility_adds_column(
         self, price_df, market_returns_df
     ):
@@ -361,6 +380,26 @@ class TestEarningsYield:
 # ---------------------------------------------------------------------------
 
 
+def test_industry_dummy_columns_follow_public_factor_order():
+    codes = ["a", "b", "c"]
+    industries = pl.DataFrame({
+        "code": codes,
+        "industry": [
+            INDUSTRY_FACTOR_NAMES[20],
+            INDUSTRY_FACTOR_NAMES[0],
+            INDUSTRY_FACTOR_NAMES[10],
+        ],
+    })
+
+    matrix = build_industry_dummy_matrix(codes, industries)
+
+    assert matrix.shape == (3, 31)
+    assert matrix[0, 20] == 1.0
+    assert matrix[1, 0] == 1.0
+    assert matrix[2, 10] == 1.0
+    assert np.all(matrix.sum(axis=1) == 1.0)
+
+
 class TestGrowth:
     def test_compute_growth_returns_dataframe(self, annual_fundamental_df):
         result = compute_growth(annual_fundamental_df)
@@ -384,6 +423,21 @@ class TestGrowth:
         )
         result = compute_growth(df)
         assert np.isnan(result["GROWTH"][0])
+
+    def test_growth_renormalizes_available_cne5_historical_weights(self):
+        df = pl.DataFrame({
+            "code": ["A"] * 5,
+            "year": [2020, 2021, 2022, 2023, 2024],
+            "营收": [100.0, 110.0, 120.0, 130.0, 140.0],
+            "净利润": [10.0, 12.0, 14.0, 16.0, 18.0],
+        })
+        sgro = 10.0 / 120.0
+        egro = 2.0 / 14.0
+
+        result = compute_growth(df)["GROWTH"][0]
+
+        expected = (0.47 / 0.71) * sgro + (0.24 / 0.71) * egro
+        assert np.isclose(result, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +481,77 @@ class TestLiquidity:
         first = result.filter(pl.col("code") == "000001").sort("date")
         liq = first["LIQUIDITY"].to_numpy()
         assert np.isnan(liq[0])
+
+    def test_liquidity_uses_volume_divided_by_shares(self):
+        turnover = np.full(21, 0.1)
+        dates = [f"2026-01-{day:02d}" for day in range(1, 22)]
+
+        result = _compute_liquidity_series(turnover, dates)
+
+        assert np.isclose(result[-1], np.log(2.1))
+
+
+def test_finalize_style_exposures_uses_market_cap_centering():
+    X = np.array([
+        [1.0, -3.0, 2.0],
+        [1.0, -1.0, 4.0],
+        [1.0, 1.0, 6.0],
+        [1.0, 3.0, 8.0],
+    ])
+    caps = np.array([1.0, 2.0, 3.0, 20.0])
+
+    result = finalize_style_exposures(X, caps, first_style=1)
+
+    np.testing.assert_array_equal(result[:, 0], X[:, 0])
+    for column in range(1, result.shape[1]):
+        assert abs(np.average(result[:, column], weights=caps)) < 1e-12
+        assert np.isclose(np.std(result[:, column]), 1.0)
+
+
+def test_batch_cmra_does_not_use_future_return_in_current_month():
+    month_index = np.repeat(np.arange(12, dtype=np.int32), 2)
+    baseline = np.zeros((1, 24))
+    changed = baseline.copy()
+    changed[0, 23] = 1.0
+
+    first = _cmra_batch_point_in_time(baseline, month_index, 12)
+    second = _cmra_batch_point_in_time(changed, month_index, 12)
+
+    assert first[0, 22] == second[0, 22]
+
+
+def test_batch_liquidity_does_not_use_future_turnover():
+    month_index = np.zeros(22, dtype=np.int32)
+    baseline = np.full((1, 22), 0.1)
+    changed = baseline.copy()
+    changed[0, 21] = 10.0
+
+    first = _liquidity_batch_point_in_time(baseline, month_index)
+    second = _liquidity_batch_point_in_time(changed, month_index)
+
+    assert np.isclose(first[0, 20], np.log(2.1))
+    assert first[0, 20] == second[0, 20]
+
+
+def test_amihud_liquidity_is_lower_for_larger_price_impact():
+    returns = np.vstack([np.full(300, 0.01), np.full(300, 0.02)])
+    amounts = np.full((2, 300), 1_000_000.0)
+
+    result = _amihud_liquidity_batch_point_in_time(returns, amounts)
+
+    assert result[0, -1] > result[1, -1]
+
+
+def test_amihud_liquidity_does_not_use_future_data():
+    returns = np.full((1, 300), 0.01)
+    amounts = np.full((1, 300), 1_000_000.0)
+    changed = amounts.copy()
+    changed[:, 250:] *= 100.0
+
+    baseline = _amihud_liquidity_batch_point_in_time(returns, amounts)
+    updated = _amihud_liquidity_batch_point_in_time(returns, changed)
+
+    np.testing.assert_allclose(baseline[:, 249], updated[:, 249])
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +714,61 @@ class TestOrthogonalize:
 
 
 class TestComputeExposures:
+    def test_pivot_returns_uses_deterministic_sorted_code_order(self):
+        df = pl.DataFrame({
+            "date": ["2024-01-02", "2024-01-02", "2024-01-02"],
+            "code": ["C", "A", "B"],
+            "daily_return": [0.03, 0.01, 0.02],
+        })
+
+        first = _pivot_returns(df)[1]
+        second = _pivot_returns(df)[1]
+
+        assert first == ["A", "B", "C"]
+        assert second == first
+
+    def test_country_exposure_remains_one(
+        self, price_df, fundamental_df, industry_df, market_returns_df
+    ):
+        result = compute_exposures(
+            price_df, fundamental_df, industry_df, market_returns_df
+        )
+
+        assert np.all(result[:, 0] == 1.0)
+
+    def test_industry_exposures_remain_one_hot(
+        self, price_df, fundamental_df, industry_df, market_returns_df
+    ):
+        result = compute_exposures(
+            price_df, fundamental_df, industry_df, market_returns_df
+        )
+        industries = result[:, 1:32]
+
+        assert set(np.unique(industries)).issubset({0.0, 1.0})
+        assert np.all(industries.sum(axis=1) == 1.0)
+
+    def test_compute_exposures_respects_requested_stock_order(
+        self, price_df, fundamental_df, industry_df, market_returns_df
+    ):
+        requested = ["000003", "000001", "000002"]
+
+        result = compute_exposures(
+            price_df,
+            fundamental_df,
+            industry_df,
+            market_returns_df,
+            stock_codes=requested,
+        )
+        size_index = 32
+        latest = price_df.filter(pl.col("date") == price_df["date"].max())
+        expected_raw = np.log(np.array([
+            latest.filter(pl.col("code") == code)["总市值"][0]
+            for code in requested
+        ]))
+
+        assert result.shape[0] == len(requested)
+        assert np.array_equal(np.argsort(result[:, size_index]), np.argsort(expected_raw))
+
     def test_compute_exposures_shape(self, price_df, fundamental_df,
                                      industry_df, market_returns_df):
         """Output is (N, 42) where N is the number of stocks at the latest date."""

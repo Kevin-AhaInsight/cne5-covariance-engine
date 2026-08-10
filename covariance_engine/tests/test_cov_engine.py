@@ -58,3 +58,23 @@ def test_get_risk_decomp_method_exists():
     weights = np.ones(100) / 100
     with pytest.raises(Exception):
         engine.get_risk_decomp(weights)
+
+
+def test_run_pipeline_accepts_codes_return_value(monkeypatch):
+    engine = object.__new__(CovEngine)
+    saved = []
+    logged = []
+    monkeypatch.setattr(engine, "_save_npy", lambda name, date, arr: saved.append(name))
+    monkeypatch.setattr(engine, "_log_compute", lambda *args: logged.append(args))
+    monkeypatch.setattr(
+        "covariance_engine.pipeline.compute_covariance",
+        lambda date: (
+            np.eye(2), np.ones((2, 42)), np.eye(42), np.ones(2),
+            ["sh.600000", "sz.000001"],
+        ),
+    )
+
+    engine._run_pipeline("2024-01-02")
+
+    assert saved == ["exposures", "factor_cov", "specific_risk", "stock_cov"]
+    assert logged[-1][1] == "OK"

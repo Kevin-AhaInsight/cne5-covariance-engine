@@ -4,24 +4,42 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "covariance-engine"
-version = "0.1.0"
+version = "0.3.0"
+description = "CNE5 daily stock covariance matrix engine with Barra-style factor risk model"
 requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Developer"}]
+keywords = ["risk-model", "covariance", "barra", "portfolio", "quant"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Programming Language :: Python :: 3.11",
+]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
     "numba>=0.58",
     "polars>=0.19",
     "pyarrow>=13.0",
+    "akshare>=1.12",
     "baostock>=0.8",
     "apscheduler>=3.10",
     "pyyaml>=6.0",
+    "aiohttp-socks>=0.9",
+    "py-mini-racer>=0.6",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4"]
 
+[project.scripts]
+covariance-engine = "covariance_engine.__main__:main"
+
 [tool.setuptools.packages.find]
 include = ["covariance_engine", "covariance_engine.*"]
+
+[tool.setuptools.package-data]
+covariance_engine = ["config.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["covariance_engine/tests"]

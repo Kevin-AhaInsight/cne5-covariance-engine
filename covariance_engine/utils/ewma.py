@@ -39,15 +39,34 @@ def _ewma_vol_numba(returns: np.ndarray, lam: float, seed_window: int) -> np.nda
     var = np.empty(T, dtype=np.float64)
 
     if seed_window > 0 and seed_window < T:
-        var[seed_window - 1] = np.var(returns[:seed_window])
+        count = 0
+        mean = 0.0
+        for t in range(seed_window):
+            if np.isfinite(returns[t]):
+                mean += returns[t]
+                count += 1
+        mean = mean / count if count > 0 else 0.0
+        initial_var = 0.0
+        if count > 0:
+            for t in range(seed_window):
+                if np.isfinite(returns[t]):
+                    initial_var += (returns[t] - mean) ** 2
+            initial_var /= count
+        var[seed_window - 1] = initial_var
         for t in range(seed_window, T):
-            var[t] = lam * var[t - 1] + (1.0 - lam) * returns[t] ** 2
+            if np.isfinite(returns[t]):
+                var[t] = lam * var[t - 1] + (1.0 - lam) * returns[t] ** 2
+            else:
+                var[t] = var[t - 1]
         for t in range(seed_window - 1):
             var[t] = var[seed_window - 1]
     else:
-        var[0] = returns[0] ** 2
+        var[0] = returns[0] ** 2 if np.isfinite(returns[0]) else 0.0
         for t in range(1, T):
-            var[t] = lam * var[t - 1] + (1.0 - lam) * returns[t] ** 2
+            if np.isfinite(returns[t]):
+                var[t] = lam * var[t - 1] + (1.0 - lam) * returns[t] ** 2
+            else:
+                var[t] = var[t - 1]
 
     for t in range(T):
         if var[t] < 0.0:
@@ -98,23 +117,29 @@ def _nw_cov_numba(factor_returns: np.ndarray, delta: float, nw_lags: int) -> np.
         mean_k = 0.0
         w_total = 0.0
         for t in range(T):
-            mean_k += weights[t] * factor_returns[t, k]
-            w_total += weights[t]
-        mean_k /= w_total
+            value = factor_returns[t, k]
+            if np.isfinite(value):
+                mean_k += weights[t] * value
+                w_total += weights[t]
+        mean_k = mean_k / w_total if w_total > 0.0 else 0.0
         for t in range(T):
-            demeaned[t, k] = factor_returns[t, k] - mean_k
+            value = factor_returns[t, k]
+            demeaned[t, k] = value - mean_k if np.isfinite(value) else np.nan
 
     # Lag-0 covariance
     cov = np.zeros((K, K), dtype=np.float64)
-    w_sum = 0.0
-    for t in range(T):
-        w = weights[t]
-        w_sum += w
-        for i in range(K):
-            di = demeaned[t, i]
-            for j in range(K):
-                cov[i, j] += w * di * demeaned[t, j]
-    cov /= w_sum
+    for i in range(K):
+        for j in range(K):
+            total = 0.0
+            pair_weight = 0.0
+            for t in range(T):
+                di = demeaned[t, i]
+                dj = demeaned[t, j]
+                if np.isfinite(di) and np.isfinite(dj):
+                    total += weights[t] * di * dj
+                    pair_weight += weights[t]
+            if pair_weight > 0.0:
+                cov[i, j] = total / pair_weight
 
     # Lagged terms with Bartlett weights
     if nw_lags > 0:
@@ -125,16 +150,19 @@ def _nw_cov_numba(factor_returns: np.ndarray, delta: float, nw_lags: int) -> np.
             w_bartlett = (nw_lags + 1 - lag) / (nw_lags + 1)
 
             lag_cov = np.zeros((K, K), dtype=np.float64)
-            w_lag_sum = 0.0
-            for t in range(n_obs):
-                w = delta ** (n_obs - 1 - t)
-                w_lag_sum += w
-                for i in range(K):
-                    di = demeaned[t, i]
-                    for j in range(K):
-                        lag_cov[i, j] += w * di * demeaned[t + lag, j]
-            if w_lag_sum > 0.0:
-                lag_cov /= w_lag_sum
+            for i in range(K):
+                for j in range(K):
+                    total = 0.0
+                    pair_weight = 0.0
+                    for t in range(n_obs):
+                        di = demeaned[t, i]
+                        dj = demeaned[t + lag, j]
+                        if np.isfinite(di) and np.isfinite(dj):
+                            weight = delta ** (n_obs - 1 - t)
+                            total += weight * di * dj
+                            pair_weight += weight
+                    if pair_weight > 0.0:
+                        lag_cov[i, j] = total / pair_weight
             for i in range(K):
                 for j in range(K):
                     cov[i, j] += w_bartlett * (lag_cov[i, j] + lag_cov[j, i])

@@ -1,42 +1,22 @@
 # covariance_engine/data_loader.py
-"""Module 1: Data loader — fetches price, fundamental, and industry data from baostock.
+"""Module 1: Data loader — fetches price from Sina Finance, industry from AKShare.
 
 Outputs three Polars DataFrames saved as Parquet files in data/raw/:
-- price:      Daily OHLCV data with computed daily_return
-- fundamental: Market cap data (circulating and total)
-- industry:    Stock-to-Shenwan-industry mapping
+- price:      Daily OHLCV data with computed daily_return (Sina Finance via SOCKS5 proxy pool)
+- fundamental: Market cap data (circulating and total, derived from price/volume)
+- industry:    Stock-to-Shenwan-industry mapping (AKShare, 7-day cache)
 """
-
 from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta
 from typing import Optional
 
-import baostock as bs
 import polars as pl
 
 
-# ---------------------------------------------------------------------------
-# Public helper
-# ---------------------------------------------------------------------------
-
 def clean_suspend_returns(df: pl.DataFrame) -> pl.DataFrame:
-    """Mark suspended-day returns as NaN (zero volume → NaN return).
-
-    Adds a ``daily_return`` column: ``close / preclose - 1`` when volume > 0,
-    ``NaN`` when volume == 0.
-
-    Parameters
-    ----------
-    df : pl.DataFrame
-        Must contain columns ``close``, ``preclose``, ``volume``.
-
-    Returns
-    -------
-    pl.DataFrame
-        Input DataFrame with new ``daily_return`` column.
-    """
+    """Mark suspended-day returns as NaN (zero volume -> NaN return)."""
     return df.with_columns(
         pl.when(pl.col("volume") > 0)
         .then(pl.col("close") / pl.col("preclose") - 1.0)
@@ -45,25 +25,28 @@ def clean_suspend_returns(df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-# ---------------------------------------------------------------------------
-# DataLoader
-# ---------------------------------------------------------------------------
+def merge_incremental_prices(
+    existing: pl.DataFrame, fetched: pl.DataFrame,
+) -> pl.DataFrame:
+    """Merge on (date, code), preserving validated cached overlap rows."""
+    if fetched.is_empty():
+        return existing.sort(["code", "date"])
+    return (
+        pl.concat([fetched, existing], how="diagonal_relaxed")
+        .unique(subset=["date", "code"], keep="last")
+        .sort(["code", "date"])
+    )
+
 
 class DataLoader:
-    """Load price, fundamental, and industry data from baostock.
-
-    Parameters
-    ----------
-    config_path : str or None
-        Path to the YAML configuration file.  Defaults to ``config.yaml``
-        in the same directory as this module.
-    """
+    """Load price, fundamental, and industry data."""
 
     def __init__(self, config_path: Optional[str] = None) -> None:
         if config_path is None:
             config_path = os.path.join(os.path.dirname(__file__), "config.yaml")
 
         import yaml
+
         with open(config_path, "r", encoding="utf-8") as f:
             self.config = yaml.safe_load(f)
 
@@ -72,7 +55,6 @@ class DataLoader:
         self.min_listed_days: int = data_cfg["min_listed_days"]
         self.exclude_st: bool = data_cfg.get("exclude_st", True)
 
-        # Project root is the parent of the covariance_engine package directory
         self._project_root = os.path.normpath(
             os.path.join(os.path.dirname(__file__), "..")
         )
@@ -82,7 +64,10 @@ class DataLoader:
     # ------------------------------------------------------------------
 
     def load_all(self, end_date: str) -> dict[str, pl.DataFrame]:
-        """Load price, fundamental, and industry data from baostock.
+        """Load price, fundamental, and industry data.
+
+        Stock universe comes from SW industry classification (AKShare, cached).
+        Price data comes from Sina Finance via SOCKS5 proxy pool.
 
         Parameters
         ----------
@@ -92,157 +77,208 @@ class DataLoader:
         Returns
         -------
         dict[str, pl.DataFrame]
-            Dictionary with keys ``"price"``, ``"fundamental"``, ``"industry"``,
-            each mapping to a Polars DataFrame.
+            Keys: ``"price"``, ``"fundamental"``, ``"industry"``.
         """
-        lg = bs.login()
-        if lg.error_code != "0":
-            raise RuntimeError(f"baostock login failed: {lg.error_msg}")
+        # 1. Get stock universe from SW industry
+        industry_all = self._load_industry()
 
-        try:
-            # 1. Discover tradable stock codes
-            stock_codes = self._get_tradable_stocks(end_date)
-
-            # 2. Remove ST / *ST stocks
-            if self.exclude_st:
-                stock_codes = self._filter_st_stocks(stock_codes)
-
-            # 3. Query K-line (daily price/volume) for each stock
-            price_dfs: list[pl.DataFrame] = []
-            for code in stock_codes:
-                df = self._query_kline(code, end_date)
-                if df is not None and len(df) > 0:
-                    price_dfs.append(df)
-
-            if price_dfs:
-                price_df = pl.concat(price_dfs)
-                price_df = clean_suspend_returns(price_df)
-                price_df = self._filter_min_listed(price_df)
-            else:
-                # Empty schema matching expected columns
-                price_df = pl.DataFrame(schema={
-                    "date": pl.Utf8,
-                    "code": pl.Utf8,
-                    "open": pl.Float64,
-                    "high": pl.Float64,
-                    "low": pl.Float64,
-                    "close": pl.Float64,
-                    "preclose": pl.Float64,
-                    "volume": pl.Float64,
-                    "amount": pl.Float64,
-                    "turn": pl.Float64,
-                    "daily_return": pl.Float64,
-                })
-
-            # 4. Load industry classification
-            industry_df = self._load_industry(stock_codes)
-
-            # 5. Compute / load fundamental (market cap) data
-            fundamental_df = self._load_fundamental(price_df)
-
-            # 6. Persist to Parquet
-            self._save_parquet(price_df, fundamental_df, industry_df, end_date)
-
+        if len(industry_all) == 0:
             return {
-                "price": price_df,
-                "fundamental": fundamental_df,
-                "industry": industry_df,
+                "price": pl.DataFrame(),
+                "fundamental": pl.DataFrame(),
+                "industry": pl.DataFrame(),
             }
 
-        finally:
-            bs.logout()
+        stock_codes = industry_all["code"].unique().to_list()
+
+        # 2. Fetch K-line from Sina Finance
+        scores_path = os.path.join(self._project_root, "scores.json")
+        from covariance_engine.sina_loader import fetch_sina_klines
+
+        raw_df = fetch_sina_klines(stock_codes, scores_path)
+
+        # 3. Filter to date range, compute returns, filter min listed
+        if len(raw_df) > 0:
+            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
+            start_dt = end_dt - timedelta(days=self.history_days * 2)
+            start_date = start_dt.strftime("%Y-%m-%d")
+            price_df = raw_df.filter(
+                (pl.col("date") >= start_date) & (pl.col("date") <= end_date)
+            )
+            price_df = clean_suspend_returns(price_df)
+            price_df = self._filter_min_listed(price_df)
+        else:
+            price_df = raw_df
+
+        # 4. Filter industry to stocks with price data
+        if len(price_df) > 0:
+            valid_codes = price_df["code"].unique().to_list()
+            industry_df = industry_all.filter(pl.col("code").is_in(valid_codes))
+        else:
+            industry_df = industry_all.clear()
+
+        # 5. Fundamental (market cap) from price/volume
+        fundamental_df = self._load_fundamental(price_df)
+
+        # 6. Persist
+        self._save_parquet(price_df, fundamental_df, industry_df, end_date)
+
+        return {
+            "price": price_df,
+            "fundamental": fundamental_df,
+            "industry": industry_df,
+        }
 
     # ------------------------------------------------------------------
-    # Private helpers — baostock interaction
+    # Incremental update
     # ------------------------------------------------------------------
 
-    def _get_tradable_stocks(self, end_date: str) -> list[str]:
-        """Return codes of stocks with normal trading status on *end_date*.
+    def update_price(
+        self,
+        end_date: str,
+        *,
+        base_date: Optional[str] = None,
+    ) -> pl.DataFrame:
+        """Incrementally update price data: fetch new dates only, append.
 
-        Uses ``bs.query_all_stock`` which returns codes for every stock that
-        was ever listed up to *end_date*.  We keep only those whose
-        tradeStatus is ``"1"`` (normal trading).
+        Finds the latest existing price Parquet, fetches Sina K-line for all
+        stocks, keeps only dates not already cached, appends, and saves.
+
+        Parameters
+        ----------
+        end_date : str
+            Target date in ``"YYYY-MM-DD"`` format.
+        base_date : str or None
+            Base Parquet date. If None, auto-discovers the latest
+            ``price_*.parquet`` in ``data/raw/``.
+
+        Returns
+        -------
+        pl.DataFrame
+            Updated price DataFrame covering all dates.
         """
-        rs = bs.query_all_stock(end_date)
-        codes: list[str] = []
-        while rs.next():
-            row = rs.get_row_data()
-            if len(row) >= 2 and row[1] == "1":
-                codes.append(row[0])
-        return codes
+        raw_dir = os.path.join(self._project_root, "data", "raw")
 
-    def _filter_st_stocks(self, codes: list[str]) -> list[str]:
-        """Return only codes whose stock name does **not** contain ST/*ST."""
-        clean: list[str] = []
-        for code in codes:
-            rs = bs.query_stock_basic(code)
-            if rs.error_code == "0" and rs.next():
-                row = rs.get_row_data()
-                code_name = row[1] if len(row) > 1 else ""
-                if "ST" not in code_name and "*ST" not in code_name:
-                    clean.append(code)
-            else:
-                # If we cannot fetch basic info, exclude the stock
-                continue
-        return clean
+        # Discover latest existing price file
+        if base_date is None:
+            candidates = sorted(
+                f for f in os.listdir(raw_dir)
+                if f.startswith("price_") and f.endswith(".parquet")
+            )
+            if not candidates:
+                # No existing data — do a full load
+                return self.load_all(end_date)["price"]
+            base_date = candidates[-1].replace("price_", "").replace(".parquet", "")
 
-    def _query_kline(self, code: str, end_date: str) -> Optional[pl.DataFrame]:
-        """Fetch daily K-line for a single stock, return Polars DataFrame.
+        base_path = os.path.join(raw_dir, f"price_{base_date}.parquet")
+        print(f"  Base price data: {base_path}")
+        existing = pl.read_parquet(base_path)
+        long_history_path = os.path.join(
+            self._project_root, "data", "reference", "price_history.parquet"
+        )
+        has_long_history = os.path.exists(long_history_path)
+        if has_long_history:
+            from covariance_engine.history_loader import merge_price_history
 
-        Returns ``None`` when the query fails or no data is returned.
-        """
+            existing = merge_price_history(
+                existing, pl.read_parquet(long_history_path)
+            )
+        existing_dates = set(existing["date"].unique().to_list())
+
+        # If cached data already covers end_date, skip fetch
+        max_cached = max(existing_dates)
+        if max_cached >= end_date:
+            print(f"  Cache covers up to {max_cached} >= {end_date}, skipping fetch")
+            existing = self._filter_price_window(
+                existing, end_date, preserve_long_history=has_long_history
+            )
+            existing = self._filter_min_listed(existing)
+            return existing
+
+        # Probe one stock first — skip full fetch if market hasn't updated
+        scores_path = os.path.join(self._project_root, "scores.json")
+        from covariance_engine.sina_loader import fetch_sina_klines
+
+        print(f"  Probing sh.600519 for new trade dates...")
+        probe = fetch_sina_klines(["sh.600519"], scores_path)
+        if len(probe) == 0:
+            raise RuntimeError(
+                "price update probe failed; cannot conclude that the cache is current"
+            )
+        if probe["date"].max() <= max_cached:
+            print(f"  No new trading days since {max_cached}, skipping fetch")
+            existing = self._filter_price_window(
+                existing, end_date, preserve_long_history=has_long_history
+            )
+            existing = self._filter_min_listed(existing)
+            return existing
+
+        # Fetch full universe from Sina
+        industry_all = self._load_industry()
+        codes = industry_all["code"].unique().to_list()
+
+        raw_df = fetch_sina_klines(codes, scores_path)
+
+        # Fill missing (date, code) pairs as well as append new dates.
+        if len(raw_df) > 0:
+            existing_keys = existing.select("date", "code")
+            new_df = raw_df.join(
+                existing_keys, on=["date", "code"], how="anti"
+            )
+            n_new_dates = new_df["date"].n_unique()
+            n_new_rows = len(new_df)
+            print(f"  {n_new_rows} new rows ({n_new_dates} new dates)")
+
+            if n_new_rows == 0:
+                print("  No new data to append")
+                return existing
+
+            # Compute daily_return for new rows, concat
+            new_df = clean_suspend_returns(new_df)
+            updated = merge_incremental_prices(existing, new_df)
+        else:
+            raise RuntimeError("full-universe price update returned no rows")
+
+        # Filter to date range and re-apply min_listed
+        updated = self._filter_price_window(
+            updated, end_date, preserve_long_history=has_long_history
+        )
+        updated = self._filter_min_listed(updated)
+
+        # Save updated price
+        self._save_parquet(
+            updated,
+            pl.DataFrame(schema={"date": pl.Utf8, "code": pl.Utf8}),
+            pl.DataFrame(schema={"code": pl.Utf8, "industry": pl.Utf8}),
+            end_date,
+        )
+        print(f"  Saved price_{end_date}.parquet")
+
+        return updated
+
+    def _filter_price_window(
+        self,
+        frame: pl.DataFrame,
+        end_date: str,
+        *,
+        preserve_long_history: bool,
+    ) -> pl.DataFrame:
+        """Apply the rolling window unless an explicit long-history cache exists."""
+        if preserve_long_history:
+            return frame.filter(pl.col("date") <= end_date)
         end_dt = datetime.strptime(end_date, "%Y-%m-%d")
-        start_dt = end_dt - timedelta(days=self.history_days * 2)
-        start_date = start_dt.strftime("%Y-%m-%d")
-
-        fields = (
-            "date,code,open,high,low,close,preclose,volume,amount,turn,tradestatus"
+        start_date = (end_dt - timedelta(days=self.history_days * 2)).strftime(
+            "%Y-%m-%d"
         )
-        rs = bs.query_history_k_data_plus(
-            code, fields,
-            start_date=start_date, end_date=end_date,
-            frequency="d", adjustflag="3",
+        return frame.filter(
+            (pl.col("date") >= start_date) & (pl.col("date") <= end_date)
         )
-
-        if rs.error_code != "0":
-            return None
-
-        rows: list[list[str]] = []
-        while rs.next():
-            rows.append(rs.get_row_data())
-
-        if not rows:
-            return None
-
-        # Baostock returns all values as strings; Polars will coerce to float.
-        df = pl.DataFrame(
-            data=rows,
-            orient="row",
-            schema={
-                "date": pl.Utf8,
-                "code": pl.Utf8,
-                "open": pl.Float64,
-                "high": pl.Float64,
-                "low": pl.Float64,
-                "close": pl.Float64,
-                "preclose": pl.Float64,
-                "volume": pl.Float64,
-                "amount": pl.Float64,
-                "turn": pl.Float64,
-                "tradestatus": pl.Utf8,
-            },
-        )
-
-        # Keep only normal-trading days, then drop the tradestatus column
-        df = df.filter(pl.col("tradestatus") == "1")
-        return df.select(pl.exclude("tradestatus"))
 
     # ------------------------------------------------------------------
     # Data filtering
     # ------------------------------------------------------------------
 
     def _filter_min_listed(self, df: pl.DataFrame) -> pl.DataFrame:
-        """Remove stocks with fewer than ``min_listed_days`` observations."""
         counts = df.group_by("code").agg(pl.len().alias("n_obs"))
         valid_codes = counts.filter(
             pl.col("n_obs") >= self.min_listed_days
@@ -250,81 +286,104 @@ class DataLoader:
         return df.filter(pl.col("code").is_in(valid_codes))
 
     # ------------------------------------------------------------------
-    # Industry & fundamental loading
+    # Industry loading (AKShare + 7-day Parquet cache)
     # ------------------------------------------------------------------
 
-    def _load_industry(self, codes: list[str]) -> pl.DataFrame:
-        """Load Shenwan (SW) industry classification for each stock code."""
-        rows: list[dict[str, str]] = []
-        for code in codes:
-            rs = bs.query_stock_industry(code)
-            if rs.error_code == "0" and rs.next():
-                row = rs.get_row_data()
-                # row: [code, industry_name, classification]
-                # Keep any row where industryClassification is SW or unspecified
-                industry = row[1] if len(row) > 1 else ""
-                rows.append({"code": row[0], "industry": industry})
-        return pl.DataFrame(
-            rows,
-            schema={"code": pl.Utf8, "industry": pl.Utf8},
-        )
+    def _load_industry(
+        self, codes: Optional[list[str]] = None,
+    ) -> pl.DataFrame:
+        """Load SW industry classification. If codes is None, return all stocks.
+
+        Uses 7-day Parquet cache; falls back to AKShare on cache miss.
+        """
+        cache_dir = os.path.join(self._project_root, "data", "reference")
+        cache_path = os.path.join(cache_dir, "sw_industry.parquet")
+
+        if os.path.exists(cache_path):
+            mtime = datetime.fromtimestamp(os.path.getmtime(cache_path))
+            if (datetime.now() - mtime).days < 7:
+                industry_df = pl.read_parquet(cache_path)
+                if codes is not None:
+                    industry_df = industry_df.filter(pl.col("code").is_in(codes))
+                return industry_df
+
+        try:
+            import akshare as ak
+
+            sw_list = ak.sw_index_first_info()
+            all_rows: list[dict[str, str]] = []
+
+            for _, row in sw_list.iterrows():
+                sw_code = str(row["行业代码"]).split(".")[0]
+                name = str(row["行业名称"])
+                try:
+                    comp = ak.index_component_sw(symbol=sw_code)
+                    for _, c in comp.iterrows():
+                        stock_code = str(c["证券代码"])
+                        all_rows.append({
+                            "code": self._normalise_stock_code(stock_code),
+                            "industry": name,
+                        })
+                except Exception:
+                    continue
+
+            industry_df = pl.DataFrame(
+                all_rows,
+                schema={"code": pl.Utf8, "industry": pl.Utf8},
+            )
+
+            os.makedirs(cache_dir, exist_ok=True)
+            industry_df.write_parquet(cache_path, compression="zstd")
+
+        except Exception:
+            if os.path.exists(cache_path):
+                industry_df = pl.read_parquet(cache_path)
+            else:
+                raise RuntimeError(
+                    "Cannot load SW industry data: AKShare unavailable "
+                    "and no cache found at " + cache_path
+                )
+
+        if codes is not None:
+            industry_df = industry_df.filter(pl.col("code").is_in(codes))
+        return industry_df
+
+    @staticmethod
+    def _normalise_stock_code(code: str) -> str:
+        code = code.strip()
+        if code.startswith("6"):
+            return f"sh.{code}"
+        if code.startswith(("0", "3")):
+            return f"sz.{code}"
+        if code.startswith(("4", "8")):
+            return f"bj.{code}"
+        return f"sz.{code}"
+
+    # ------------------------------------------------------------------
+    # Fundamental (market cap) derived from price/volume
+    # ------------------------------------------------------------------
 
     def _load_fundamental(self, price_df: pl.DataFrame) -> pl.DataFrame:
-        """Compute market-cap data from price/volume/turnover.
-
-        Derives circulating shares from turnover rate:
-
-            circulating_shares = volume / (turnover_rate / 100)
-
-        then:
-
-            circulating_market_cap = close * circulating_shares
-            total_market_cap       = circulating_market_cap  (proxied)
-
-        Shares are forward-filled within each stock on non-trading days.
-        """
         schema = {
-            "date": pl.Utf8,
-            "code": pl.Utf8,
+            "date": pl.Utf8, "code": pl.Utf8,
             "circulating_market_cap": pl.Float64,
             "total_market_cap": pl.Float64,
         }
         if len(price_df) == 0:
             return pl.DataFrame(schema=schema)
 
-        return (
-            price_df
-            # Estimate circulating shares from turnover rate
-            .with_columns(
-                pl.when(
-                    (pl.col("volume") > 0) & (pl.col("turn") > 0)
-                )
-                .then(pl.col("volume") / (pl.col("turn") / 100.0))
-                .otherwise(None)
-                .alias("_circ_shares")
-            )
-            # Forward-fill within each stock
-            .with_columns(
-                pl.col("_circ_shares")
-                .forward_fill()
-                .over("code")
-                .alias("_circ_shares_ff")
-            )
-            # Fallback: if no turnover data at all, use volume as proxy
-            .with_columns(
-                pl.col("_circ_shares_ff")
-                .fill_null(pl.col("volume"))
-                .alias("_circ_shares_final")
-            )
-            # Compute market caps
-            .with_columns(
-                (pl.col("close") * pl.col("_circ_shares_final"))
-                .alias("circulating_market_cap"),
-            )
-            .with_columns(
-                pl.col("circulating_market_cap").alias("total_market_cap"),
-            )
-            .select("date", "code", "circulating_market_cap", "total_market_cap")
+        from covariance_engine.fundamental_loader import (
+            build_market_cap_history,
+            load_market_cap_snapshot,
+        )
+
+        snapshot = load_market_cap_snapshot(self._project_root)
+        enriched = build_market_cap_history(price_df, snapshot)
+        return enriched.select(
+            "date",
+            "code",
+            pl.col("total_market_cap").alias("circulating_market_cap"),
+            "total_market_cap",
         )
 
     # ------------------------------------------------------------------
@@ -338,7 +397,6 @@ class DataLoader:
         industry_df: pl.DataFrame,
         end_date: str,
     ) -> None:
-        """Write DataFrames to compressed Parquet files under ``data/raw/``."""
         raw_dir = os.path.join(self._project_root, "data", "raw")
         os.makedirs(raw_dir, exist_ok=True)
 

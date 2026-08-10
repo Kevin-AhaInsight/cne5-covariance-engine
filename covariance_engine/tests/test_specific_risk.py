@@ -2,9 +2,19 @@
 import numpy as np
 import pytest
 from covariance_engine.specific_risk import (
+    _vra_adjustment,
     bayesian_shrinkage,
     compute_specific_risk,
 )
+
+
+def test_specific_vra_applies_volatility_multiplier_directly():
+    """A realized/predicted volatility ratio of two must double sigma."""
+    returns = np.full((8, 3), 2.0)
+
+    result = _vra_adjustment(returns, np.ones(3), half_life=42)
+
+    np.testing.assert_allclose(result, np.full(3, 2.0))
 
 
 def test_bayesian_shrinkage_extreme_outlier():
@@ -41,6 +51,17 @@ def test_compute_specific_risk_output_shape():
     mcap = rng.uniform(1e9, 1e11, N)
     sigma = compute_specific_risk(specific_returns, mcap)
     assert sigma.shape == (N,)
+
+
+def test_compute_specific_risk_skips_missing_returns():
+    rng = np.random.default_rng(42)
+    returns = rng.normal(0, 0.02, size=(100, 5))
+    returns[10:20, 0] = np.nan
+    returns[30, 2] = np.nan
+
+    sigma = compute_specific_risk(returns, np.linspace(1e9, 5e9, 5))
+
+    assert np.isfinite(sigma).all()
     assert np.all(sigma > 0)
     assert np.all(np.isfinite(sigma))
 

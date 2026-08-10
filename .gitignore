@@ -27,6 +27,10 @@ venv/
 *.swp
 *.swo
 
+# Backups & secrets
+_backups/
+scores.json
+
 # OS junk
 .DS_Store
 Thumbs.db

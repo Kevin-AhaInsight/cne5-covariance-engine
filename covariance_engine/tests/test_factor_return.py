@@ -7,7 +7,10 @@ import pytest
 from covariance_engine.factor_return import (
     weighted_ls_regression,
     daily_cross_sectional_regression,
+    daily_cross_sectional_regression_time_varying,
+    regress_exposure_archive,
 )
+from covariance_engine.exposure_history import ExposureDay
 
 
 # ---------------------------------------------------------------------------
@@ -90,3 +93,125 @@ def test_daily_regression_handles_nan_returns():
     )
     assert np.all(np.isnan(factor_rets[0]))  # all-NaN day
     assert not np.all(np.isnan(factor_rets[2]))  # clean day
+
+
+def test_daily_regression_enforces_cap_weighted_industry_constraint():
+    n_per_industry = 20
+    industries = np.repeat(np.arange(3), n_per_industry)
+    N = len(industries)
+    country = np.ones(N)
+    dummies = np.eye(3)[industries]
+    style = np.linspace(-1.0, 1.0, N)
+    exposures = np.column_stack([country, dummies, style])
+    market_caps = np.ones(N)
+    true_f = np.array([0.01, 0.003, -0.001, -0.002, 0.004])
+    returns = (exposures @ true_f).reshape(1, -1)
+
+    estimated, residuals = daily_cross_sectional_regression(
+        returns, exposures, market_caps, industry_count=3,
+    )
+
+    industry_weights = exposures[:, 1:4].T @ market_caps
+    industry_weights /= industry_weights.sum()
+    assert industry_weights @ estimated[0, 1:4] == pytest.approx(0.0, abs=1e-12)
+    assert np.max(np.abs(residuals)) < 1e-10
+    assert np.max(np.abs(estimated)) < 0.1
+
+
+def test_time_varying_exposures_recover_daily_factor_returns():
+    X = np.array([
+        [[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]],
+        [[1.0, 0.0], [1.0, 2.0], [1.0, 4.0]],
+    ])
+    true_f = np.array([[0.01, 0.02], [0.03, -0.01]])
+    returns = np.einsum("tnk,tk->tn", X, true_f)
+
+    estimated, residual = daily_cross_sectional_regression_time_varying(
+        returns, X, np.ones((2, 3)), industry_count=None, min_valid=3,
+    )
+
+    np.testing.assert_allclose(estimated, true_f, atol=1e-12)
+    np.testing.assert_allclose(residual, 0.0, atol=1e-12)
+
+
+def test_time_varying_industry_constraint_ignores_unaligned_nan_rows():
+    exposures = np.array([[
+        [1.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 2.0],
+        [np.nan, np.nan, np.nan],
+    ]])
+    returns = np.array([[0.01, 0.03, 0.05, 0.02]])
+    caps = np.array([[1.0, 2.0, 3.0, np.nan]])
+
+    factor_returns, specific_returns = (
+        daily_cross_sectional_regression_time_varying(
+            returns,
+            exposures,
+            caps,
+            industry_count=1,
+            min_valid=3,
+        )
+    )
+
+    assert np.all(np.isfinite(factor_returns[0]))
+    np.testing.assert_allclose(specific_returns[0, :3], 0.0, atol=1e-12)
+
+
+def test_archive_regression_loads_prior_day_exposure(tmp_path, monkeypatch):
+    for date in ("2026-01-01", "2026-01-02", "2026-01-03"):
+        (tmp_path / f"exposures_{date}.parquet").touch()
+    loaded = []
+
+    def fake_load(root, date):
+        loaded.append(date)
+        return ExposureDay(
+            X=np.ones((1, 42)), codes=["a"], market_cap=np.ones(1),
+            growth_source=np.array(["raw"]),
+            liquidity_source=np.array(["raw"]), quality=None,
+        )
+
+    monkeypatch.setattr(
+        "covariance_engine.exposure_history.load_daily_exposure", fake_load
+    )
+    monkeypatch.setattr(
+        "covariance_engine.factor_return.daily_cross_sectional_regression_time_varying",
+        lambda returns, exposures, caps, **kwargs: (
+            np.zeros((1, 42)), np.zeros_like(returns)
+        ),
+    )
+
+    regress_exposure_archive(
+        np.zeros((2, 1)), ["2026-01-02", "2026-01-03"], ["a"], tmp_path
+    )
+
+    assert loaded == ["2026-01-01", "2026-01-02"]
+
+
+def test_archive_regression_leaves_return_without_prior_exposure_nan(
+    tmp_path, monkeypatch,
+):
+    for date in ("2026-01-02", "2026-01-03"):
+        (tmp_path / f"exposures_{date}.parquet").touch()
+    monkeypatch.setattr(
+        "covariance_engine.exposure_history.load_daily_exposure",
+        lambda root, date: ExposureDay(
+            X=np.ones((1, 42)), codes=["a"], market_cap=np.ones(1),
+            growth_source=np.array(["raw"]),
+            liquidity_source=np.array(["raw"]), quality=None,
+        ),
+    )
+    monkeypatch.setattr(
+        "covariance_engine.factor_return.daily_cross_sectional_regression_time_varying",
+        lambda returns, exposures, caps, **kwargs: (
+            np.zeros((1, 42)), np.zeros_like(returns)
+        ),
+    )
+
+    factors, specific = regress_exposure_archive(
+        np.zeros((2, 1)), ["2026-01-02", "2026-01-03"], ["a"], tmp_path
+    )
+
+    assert np.isnan(factors[0]).all()
+    assert np.isnan(specific[0]).all()
+    assert np.isfinite(factors[1]).all()

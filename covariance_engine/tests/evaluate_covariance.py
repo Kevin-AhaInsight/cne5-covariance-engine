@@ -1,0 +1,319 @@
+"""Strict point-in-time CNE5D covariance forecast evaluation."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+
+PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+CNE5D_BIAS_WINDOW = 252
+EXPOSURE_LOOKBACK = 525
+RISK_LOOKBACK = 504
+STRICT_HISTORY_DAYS = EXPOSURE_LOOKBACK + RISK_LOOKBACK + CNE5D_BIAS_WINDOW
+STRICT_ARCHIVE_DAYS = RISK_LOOKBACK + CNE5D_BIAS_WINDOW + 1
+OBA_METHODS = ("none", "eigenvalue_flooring", "monte_carlo")
+
+
+def weighted_mean_bias(bias: np.ndarray, market_caps: np.ndarray) -> float:
+    mask = np.isfinite(bias) & np.isfinite(market_caps) & (market_caps > 0)
+    if not mask.any():
+        return float("nan")
+    return float(np.average(bias[mask], weights=market_caps[mask]))
+
+
+def compare_models(old_result: dict, new_result: dict) -> dict:
+    for key in ("dates", "portfolio_ids"):
+        if list(old_result.get(key, [])) != list(new_result.get(key, [])):
+            raise ValueError(f"old and new model {key} do not match")
+    return {"old": old_result, "new": new_result}
+
+
+def has_strict_history(trading_days: int) -> bool:
+    return trading_days >= STRICT_HISTORY_DAYS
+
+
+def rolling_bias_stats(
+    realized: np.ndarray,
+    predicted: np.ndarray,
+    window: int = CNE5D_BIAS_WINDOW,
+) -> dict[str, np.ndarray | int]:
+    """Compute rolling bias statistics from realized returns/predicted vol."""
+    realized = np.asarray(realized, dtype=float)
+    predicted = np.asarray(predicted, dtype=float)
+    if realized.ndim == 1:
+        realized = realized[:, None]
+        predicted = predicted[:, None]
+    mean_b, p5_b, p95_b, mrad_b = [], [], [], []
+    for start in range(realized.shape[0] - window + 1):
+        biases = []
+        for column in range(realized.shape[1]):
+            r = realized[start:start + window, column]
+            p = predicted[start:start + window, column]
+            valid = np.isfinite(r) & np.isfinite(p) & (p > 0)
+            if valid.sum() < max(5, window // 2):
+                continue
+            biases.append(float(np.std(r[valid] / p[valid], ddof=1)))
+        if not biases:
+            continue
+        values = np.asarray(biases)
+        mean_b.append(float(np.mean(values)))
+        p5_b.append(float(np.percentile(values, 5)))
+        p95_b.append(float(np.percentile(values, 95)))
+        mrad_b.append(float(np.mean(np.abs(values - 1.0))))
+    return {
+        "mean_bias": np.asarray(mean_b), "p5_bias": np.asarray(p5_b),
+        "p95_bias": np.asarray(p95_b), "mrad": np.asarray(mrad_b),
+        "window": window,
+    }
+
+
+def _summarize(stats: dict) -> dict[str, float]:
+    return {
+        name: float(np.nanmean(stats[name])) if len(stats[name]) else float("nan")
+        for name in ("mean_bias", "mrad", "p5_bias", "p95_bias")
+    }
+
+
+def _archive_dates(root: Path) -> list[str]:
+    return sorted(
+        path.stem.replace("exposures_", "")
+        for path in root.glob("exposures_*.parquet")
+    )
+
+
+def _latest_archive_root(base: Path) -> Path:
+    """Locate the newest versioned production exposure namespace."""
+    candidates = [base] + [path for path in base.glob("v*_*" ) if path.is_dir()]
+    unique = list(dict.fromkeys(candidates))
+    populated = [( _archive_dates(path), path) for path in unique]
+    populated = [(dates, path) for dates, path in populated if dates]
+    if not populated:
+        return base
+    return max(populated, key=lambda item: (item[0][-1], len(item[0])))[1]
+
+
+def _returns_matrix(
+    prices: pl.DataFrame, dates: list[str], codes: list[str],
+) -> np.ndarray:
+    pivot = (
+        prices.filter(pl.col("date").is_in(dates))
+        .select("date", "code", "daily_return")
+        .pivot(index="date", on="code", values="daily_return")
+        .sort("date")
+    )
+    available = [column for column in pivot.columns if column != "date"]
+    source = pivot.select(available).to_numpy()
+    source_index = {code: index for index, code in enumerate(available)}
+    result = np.full((len(dates), len(codes)), np.nan)
+    for target, code in enumerate(codes):
+        if code in source_index:
+            result[:, target] = source[:, source_index[code]]
+    return result
+
+
+def _aligned_day(archive_root: Path, date: str, codes: list[str]):
+    from covariance_engine.exposure_history import load_daily_exposure
+
+    day = load_daily_exposure(archive_root, date)
+    index = {code: position for position, code in enumerate(day.codes)}
+    X = np.full((len(codes), 42), np.nan)
+    caps = np.full(len(codes), np.nan)
+    for target, code in enumerate(codes):
+        source = index.get(code)
+        if source is not None:
+            X[target] = day.X[source]
+            caps[target] = day.market_cap[source]
+    return X, caps
+
+
+def _portfolio_definitions(
+    X: np.ndarray, caps: np.ndarray, path: Path,
+) -> tuple[np.ndarray, list[str]]:
+    if path.exists():
+        saved = np.load(path, allow_pickle=True)
+        return saved["weights"], saved["labels"].tolist()
+    rng = np.random.default_rng(20260805)
+    N = X.shape[0]
+    weights, labels = [], []
+    for index in range(100):
+        w = rng.normal(size=N)
+        w -= np.mean(w)
+        w /= np.sum(np.abs(w))
+        weights.append(w); labels.append(f"random_active_{index:03d}")
+    for index in range(20):
+        w = rng.exponential(size=N) * np.sqrt(np.maximum(caps, 0.0))
+        w /= np.sum(w)
+        weights.append(w); labels.append(f"long_only_{index:02d}")
+    for style in range(32, 42):
+        w = np.nan_to_num(X[:, style], nan=0.0)
+        w -= np.mean(w)
+        scale = np.sum(np.abs(w))
+        if scale > 0:
+            w /= scale
+        weights.append(w); labels.append(f"active_style_{style - 32:02d}")
+    ridge = X @ np.linalg.pinv(X.T @ X + 0.1 * np.eye(X.shape[1]))
+    for index in range(10):
+        target = rng.normal(size=X.shape[1])
+        w = ridge @ target
+        w -= np.mean(w)
+        w /= np.sum(np.abs(w))
+        weights.append(w); labels.append(f"robust_ridge_{index:02d}")
+    matrix = np.asarray(weights)
+    np.savez(path, weights=matrix, labels=np.asarray(labels, dtype=object))
+    return matrix, labels
+
+
+def _evaluate_model(
+    name: str,
+    returns: np.ndarray,
+    factor_returns: np.ndarray,
+    specific_returns: np.ndarray,
+    dates: list[str],
+    codes: list[str],
+    archive_root: Path,
+    portfolios: np.ndarray,
+    fixed_X: np.ndarray | None = None,
+    fixed_caps: np.ndarray | None = None,
+) -> dict:
+    from covariance_engine.factor_cov import compute_factor_covariance
+    from covariance_engine.specific_risk import compute_specific_risk
+
+    forecast_dates = dates[RISK_LOOKBACK:]
+    result = {
+        "name": name, "dates": forecast_dates,
+        "portfolio_ids": list(range(len(portfolios))), "methods": {},
+    }
+    realized_factor = factor_returns[RISK_LOOKBACK:]
+    realized_specific = specific_returns[RISK_LOOKBACK:]
+    realized_portfolio = returns[RISK_LOOKBACK:] @ portfolios.T
+    predicted_factor = {
+        method: np.full_like(realized_factor, np.nan) for method in OBA_METHODS
+    }
+    predicted_portfolio = {
+        method: np.full_like(realized_portfolio, np.nan) for method in OBA_METHODS
+    }
+    predicted_specific = np.full_like(realized_specific, np.nan)
+
+    for output_index, t in enumerate(range(RISK_LOOKBACK, len(dates))):
+        history_valid = ~np.all(~np.isfinite(factor_returns[:t]), axis=1)
+        factor_history = factor_returns[:t][history_valid]
+        if len(factor_history) < RISK_LOOKBACK:
+            continue
+        X_t, caps_t = (
+            (fixed_X, fixed_caps) if fixed_X is not None
+            else _aligned_day(archive_root, dates[t - 1], codes)
+        )
+        sigma = compute_specific_risk(specific_returns[:t], caps_t)
+        predicted_specific[output_index] = sigma
+        portfolio_specific = (portfolios ** 2) @ (sigma ** 2)
+        for method in OBA_METHODS:
+            F = compute_factor_covariance(
+                factor_history, oba_method=method,
+                n_simulations=100, seed=42, verbose=False,
+            )
+            predicted_factor[method][output_index] = np.sqrt(
+                np.maximum(np.diag(F), 0.0)
+            )
+            portfolio_X = portfolios @ np.nan_to_num(X_t, nan=0.0)
+            systematic = np.einsum("pk,kl,pl->p", portfolio_X, F, portfolio_X)
+            predicted_portfolio[method][output_index] = np.sqrt(
+                np.maximum(systematic + portfolio_specific, 0.0)
+            )
+
+    result["specific"] = _summarize(
+        rolling_bias_stats(realized_specific, predicted_specific)
+    )
+    for method in OBA_METHODS:
+        result["methods"][method] = {
+            "pure_factors": _summarize(rolling_bias_stats(
+                realized_factor, predicted_factor[method]
+            )),
+            "portfolios": _summarize(rolling_bias_stats(
+                realized_portfolio, predicted_portfolio[method]
+            )),
+        }
+    return result
+
+
+def main(short_window_diagnostic: bool = False) -> int:
+    from covariance_engine.exposure_history import load_daily_exposure
+    from covariance_engine.factor_return import (
+        daily_cross_sectional_regression,
+        regress_exposure_archive,
+    )
+
+    root = Path(PROJECT_ROOT)
+    price_path = root / "data" / "reference" / "price_history.parquet"
+    archive_root = _latest_archive_root(root / "data" / "exposure_history")
+    if not price_path.exists():
+        print("STRICT CNE5D VALIDATION: LONG PRICE HISTORY MISSING")
+        return 2
+    prices = pl.read_parquet(price_path)
+    price_days = prices["date"].n_unique()
+    if not has_strict_history(price_days) and not short_window_diagnostic:
+        print("STRICT CNE5D VALIDATION: NOT ENOUGH HISTORY")
+        print(f"Required {STRICT_HISTORY_DAYS}; found {price_days}")
+        return 2
+
+    dates = _archive_dates(archive_root)
+    if len(dates) < STRICT_ARCHIVE_DAYS:
+        print("STRICT CNE5D VALIDATION: NOT ENOUGH DAILY EXPOSURES")
+        print(f"Required {STRICT_ARCHIVE_DAYS}; found {len(dates)}")
+        return 3
+    if short_window_diagnostic:
+        print("SHORT-WINDOW DIAGNOSTIC: NON-COMPARABLE")
+    latest = load_daily_exposure(archive_root, dates[-1])
+    codes = latest.codes
+    returns = _returns_matrix(prices, dates, codes)
+    new_factor, new_specific = regress_exposure_archive(
+        returns, dates, codes, archive_root, industry_count=31,
+    )
+    old_factor, old_specific = daily_cross_sectional_regression(
+        returns, latest.X, latest.market_cap, industry_count=31,
+    )
+    portfolio_path = archive_root / "evaluation_portfolios.npz"
+    portfolios, labels = _portfolio_definitions(
+        latest.X, latest.market_cap, portfolio_path
+    )
+    new_result = _evaluate_model(
+        "daily_exposure", returns, new_factor, new_specific, dates, codes,
+        archive_root, portfolios,
+    )
+    old_result = _evaluate_model(
+        "terminal_exposure", returns, old_factor, old_specific, dates, codes,
+        archive_root, portfolios, fixed_X=latest.X, fixed_caps=latest.market_cap,
+    )
+    comparison = compare_models(old_result, new_result)
+    comparison["portfolio_labels"] = labels
+    comparison["sample"] = {
+        "price_days": price_days, "archive_days": len(dates),
+        "forecast_days": len(dates) - RISK_LOOKBACK,
+        "start": dates[0], "end": dates[-1],
+    }
+    report_path = archive_root / "strict_evaluation.json"
+    report_path.write_text(
+        json.dumps(comparison, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(comparison["sample"], ensure_ascii=False, indent=2))
+    for model_name in ("old", "new"):
+        model = comparison[model_name]
+        print(f"\n{model['name']}")
+        print(f"  specific: {model['specific']}")
+        for method, values in model["methods"].items():
+            print(f"  {method}: {values}")
+    print(f"\nReport: {report_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--short-window-diagnostic", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(main(args.short_window_diagnostic))

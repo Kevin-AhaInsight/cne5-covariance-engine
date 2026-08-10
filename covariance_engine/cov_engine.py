@@ -71,7 +71,11 @@ def synthesize_stock_covariance(
     systematic = exposures @ factor_cov @ exposures.T
     Sigma = systematic + np.diag(specific_risk ** 2)
     # Enforce exact symmetry (numerical safety)
-    return (Sigma + Sigma.T) / 2.0
+    Sigma = (Sigma + Sigma.T) / 2.0
+    # Ridge for numerical stability — MC OBA produces extreme eigenvalue
+    # ratios that can cause eigendecomposition to fail.
+    Sigma += np.eye(N) * 1e-8
+    return Sigma
 
 
 # ---------------------------------------------------------------------------
@@ -279,164 +283,25 @@ class CovEngine:
     # ------------------------------------------------------------------
 
     def _run_pipeline(self, end_date: str) -> None:
-        """Run the full six-module pipeline for *end_date*.
+        """Run the full six-module pipeline for *end_date*."""
+        from covariance_engine.pipeline import compute_covariance
 
-        All intermediate outputs are saved to ``data/<subdir>/<date>.npy``.
-        A record is written to the SQLite ``compute_log`` table on completion
-        (or failure).
-        """
         start = time.time()
         n_stocks = 0
-        n_factors = 42
         status = "OK"
 
         try:
-            # Delay imports so the module can be imported without triggering
-            # baostock login or heavy dependency chains at init time.
-            from covariance_engine.data_loader import DataLoader
-            from covariance_engine.exposure import compute_exposures
-            from covariance_engine.factor_return import (
-                daily_cross_sectional_regression,
-            )
-            from covariance_engine.factor_cov import compute_factor_covariance
-            from covariance_engine.specific_risk import compute_specific_risk
+            Sigma, X, F, sigma, codes = compute_covariance(end_date)
+            n_stocks = X.shape[0]
 
-            # ------------------------------------------------------------------
-            # Module 1 — Data loading
-            # ------------------------------------------------------------------
-            loader = DataLoader(config_path=self._config_path)
-            data = loader.load_all(end_date)
-            price_df: pl.DataFrame = data["price"]
-            fundamental_df: pl.DataFrame = data["fundamental"]
-            industry_df: pl.DataFrame = data["industry"]
-
-            if len(price_df) == 0:
-                raise ValueError(
-                    f"No price data loaded for end_date={end_date}"
-                )
-
-            latest_date = price_df["date"].max()
-
-            # Sort by code to obtain a deterministic stock ordering
-            price_df_sorted = price_df.sort(["code", "date"])
-
-            # Merge market-cap data into price_df for the style factor
-            # computations (compute_size, etc. expect 总市值 in the price df).
-            if "总市值" not in price_df_sorted.columns:
-                if "total_market_cap" in fundamental_df.columns:
-                    mcap_df = (
-                        fundamental_df.rename(
-                            {"total_market_cap": "总市值"}
-                        )
-                        .select(["date", "code", "总市值"])
-                    )
-                    price_df_sorted = price_df_sorted.join(
-                        mcap_df, on=["date", "code"], how="left"
-                    )
-                else:
-                    # Fallback: use close price as a rough proxy so that
-                    # the pipeline does not crash immediately.
-                    price_df_sorted = price_df_sorted.with_columns(
-                        pl.col("close").alias("总市值")
-                    )
-
-            # ------------------------------------------------------------------
-            # Module 2 — Factor exposures
-            # ------------------------------------------------------------------
-            exposures = compute_exposures(
-                price_df_sorted, fundamental_df, industry_df
-            )
-            n_stocks = exposures.shape[0]
-            self._save_npy("exposures", end_date, exposures)
-
-            # ------------------------------------------------------------------
-            # Build aligned daily-returns matrix (T, N)
-            #
-            # The stock ordering in *exposures* is determined by the internal
-            # logic of compute_exposures (which sorts by code when the input
-            # price_df is sorted).  We extract the stock codes independently
-            # from the same sorted price_df to build the returns matrix in
-            # the same order.
-            # ------------------------------------------------------------------
-            stock_codes = (
-                price_df_sorted.filter(pl.col("date") == latest_date)
-                .select("code")
-                .unique()
-            )["code"].to_list()
-            dates = sorted(
-                price_df_sorted["date"].unique().to_list()
-            )
-            T = len(dates)
-            N = len(stock_codes)
-            code_to_idx = {c: i for i, c in enumerate(stock_codes)}
-
-            daily_returns = np.full((T, N), np.nan, dtype=np.float64)
-            mcap_latest = np.zeros(N, dtype=np.float64)
-
-            for t, d in enumerate(dates):
-                day_df = price_df_sorted.filter(pl.col("date") == d)
-                for row_dict in day_df.to_dicts():
-                    code = row_dict["code"]
-                    ret = row_dict.get("daily_return", np.nan)
-                    idx = code_to_idx.get(code)
-                    if idx is not None:
-                        daily_returns[t, idx] = ret
-                        if d == latest_date:
-                            mcap_latest[idx] = row_dict.get("总市值", 0.0)
-
-            # ------------------------------------------------------------------
-            # Module 3 — Cross-sectional regression (factor returns)
-            # ------------------------------------------------------------------
-            factor_returns, specific_returns = (
-                daily_cross_sectional_regression(
-                    daily_returns, exposures, mcap_latest
-                )
-            )
-            self._save_npy(
-                "factor_returns/factor", end_date, factor_returns
-            )
-            self._save_npy(
-                "factor_returns/specific", end_date, specific_returns
-            )
-
-            # Filter to days where the regression succeeded
-            valid_mask = ~np.isnan(factor_returns[:, 0])
-            fr_valid = factor_returns[valid_mask]
-            sr_valid = specific_returns[valid_mask]
-
-            if len(fr_valid) < 10:
-                raise ValueError(
-                    f"Only {len(fr_valid)} valid days of factor returns "
-                    f"(need at least 10 for covariance estimation)"
-                )
-
-            # ------------------------------------------------------------------
-            # Module 4 — Factor covariance matrix
-            # ------------------------------------------------------------------
-            factor_cov = compute_factor_covariance(fr_valid)
-            self._save_npy("factor_cov", end_date, factor_cov)
-
-            # ------------------------------------------------------------------
-            # Module 5 — Specific (idiosyncratic) risk
-            # ------------------------------------------------------------------
-            specific_risk = compute_specific_risk(
-                sr_valid, mcap_latest
-            )
-            self._save_npy("specific_risk", end_date, specific_risk)
-
-            # ------------------------------------------------------------------
-            # Module 6 — Stock covariance synthesis
-            # ------------------------------------------------------------------
-            stock_cov = synthesize_stock_covariance(
-                exposures, factor_cov, specific_risk
-            )
-            self._save_npy("stock_cov", end_date, stock_cov)
+            self._save_npy("exposures", end_date, X)
+            self._save_npy("factor_cov", end_date, F)
+            self._save_npy("specific_risk", end_date, sigma)
+            self._save_npy("stock_cov", end_date, Sigma)
 
         except Exception as exc:
             status = f"FAILED: {exc}"
             raise
         finally:
             elapsed = time.time() - start
-            self._log_compute(
-                end_date, status, n_stocks, n_factors, elapsed
-            )
+            self._log_compute(end_date, status, n_stocks, 42, elapsed)

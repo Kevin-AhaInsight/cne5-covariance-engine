@@ -5,10 +5,70 @@ correctly end-to-end without relying on external data sources (baostock).
 """
 
 import numpy as np
+import inspect
+import tomllib
+from pathlib import Path
+import covariance_engine
 from covariance_engine.factor_cov import compute_factor_covariance
 from covariance_engine.specific_risk import compute_specific_risk
 from covariance_engine.cov_engine import synthesize_stock_covariance
 from covariance_engine.factor_return import daily_cross_sectional_regression
+from covariance_engine import pipeline
+
+
+def test_daily_exposure_window_is_bounded_to_risk_history_plus_warmup():
+    dates = [f"d{index:04d}" for index in range(2000)]
+
+    input_dates, exposure_dates = pipeline.select_exposure_window(dates)
+
+    assert exposure_dates == dates[-757:]
+    assert input_dates == dates[-(757 + 524):]
+
+
+def test_cached_runner_uses_the_public_pipeline_without_reimplementing_math():
+    source = Path(pipeline.__file__).with_name("tests").joinpath(
+        "run_cached.py"
+    ).read_text(encoding="utf-8")
+
+    assert "compute_covariance(" in source
+    assert "daily_cross_sectional_regression(" not in source
+    assert "np.where(np.isfinite(sr_last), sr_last, 0.0)" not in source
+
+
+def test_production_pipeline_has_no_terminal_exposure_or_zero_fill_fallback():
+    source = Path(pipeline.__file__).read_text(encoding="utf-8")
+
+    assert "using legacy terminal exposure" not in source
+    assert "X = np.where(np.isfinite(X), X, 0.0)" not in source
+    assert "historical fundamentals are required" in source
+
+
+def test_pipeline_passes_raw_market_cap_to_risk_estimators():
+    source = inspect.getsource(pipeline.compute_covariance)
+
+    assert "ret_pivot, dates_list, regression_codes, archive_root" in source
+    assert "compute_specific_risk(sr_valid, mcap_arr)" in source
+    assert "sr_valid[-252:]" not in source
+    assert "weights = np.sqrt(np.maximum(mcap_arr, 0))" not in source
+    assert "stock_codes = latest_exposure.codes" in source
+    assert "regression_codes" in source
+    assert "current_specific_indices" in source
+
+
+def test_pipeline_selects_market_cap_builder_from_data_mode():
+    source = inspect.getsource(pipeline.compute_covariance)
+
+    assert 'data_mode == "proxy"' in source
+    assert "build_market_cap_history" in source
+    assert "build_point_in_time_market_cap_history" in source
+    assert pipeline.FACTOR_NAMES[-1] == "LiquidityProxy"
+
+
+def test_package_version_matches_project_metadata():
+    pyproject = Path(__file__).parents[2] / "pyproject.toml"
+    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+
+    assert covariance_engine.__version__ == project["version"] == "0.3.0"
 
 
 def test_full_pipeline_with_synthetic_data():
@@ -48,7 +108,9 @@ def test_full_pipeline_with_synthetic_data():
     # ------------------------------------------------------------------
     # Module 4: Factor covariance matrix
     # ------------------------------------------------------------------
-    F = compute_factor_covariance(factor_ret_true)
+    F = compute_factor_covariance(
+        factor_ret_true, oba_method="eigenvalue_flooring",
+    )
     assert F.shape == (K, K), f"Expected ({K}, {K}), got {F.shape}"
     assert np.all(np.linalg.eigvalsh(F) > 0), (
         "Factor covariance matrix is not positive-definite"
@@ -102,7 +164,9 @@ def test_pipeline_with_extreme_returns():
     specific_ret = rng.standard_t(3, (T, N)) * 0.05
 
     # Module 4: Factor covariance
-    F = compute_factor_covariance(factor_ret)
+    F = compute_factor_covariance(
+        factor_ret, oba_method="eigenvalue_flooring",
+    )
     assert not np.any(np.isnan(F)), "Factor covariance contains NaN"
     assert np.all(np.linalg.eigvalsh(F) > 0), (
         "Factor covariance matrix is not positive-definite"

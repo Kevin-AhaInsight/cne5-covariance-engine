@@ -1,12 +1,20 @@
 data:
-  history_days: 756
+  mode: "proxy"
+  history_days: 1281
   min_listed_days: 252
   exclude_st: true
   exclude_suspend: true
+  sina_concurrency: 15            # simultaneous Sina HTTP connections
 
 regression:
   weighting: "sqrt_mcap"
   frequency: "daily"
+
+exposure_history:
+  schema_version: 1
+  descriptor_lookback_days: 525
+  raw_coverage_warning: 0.80
+  raw_coverage_severe: 0.50
 
 factor_cov:
   volatility_pass:
@@ -18,7 +26,9 @@ factor_cov:
   vra:
     half_life: 42
   oba:
-    method: "eigenvalue_flooring"
+    method: "monte_carlo"
+    n_simulations: 100
+    seed: 42
     floor_ratio: 0.01
 
 specific_risk:
