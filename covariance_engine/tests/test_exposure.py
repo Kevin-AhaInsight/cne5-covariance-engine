@@ -7,12 +7,15 @@ import pytest
 
 from covariance_engine.exposure import (
     build_industry_dummy_matrix,
+    _compute_market_returns,
     _cmra_latest,
     _cmra_batch_point_in_time,
     _amihud_liquidity_batch_point_in_time,
     _liquidity_batch_point_in_time,
     _compute_liquidity_series,
     _pivot_returns,
+    _hsigma_latest,
+    _rolling_hsigma_numba,
     compute_size,
     compute_beta,
     compute_momentum,
@@ -35,6 +38,39 @@ from covariance_engine.pipeline import INDUSTRY_FACTOR_NAMES
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+def test_rolling_hsigma_removes_weighted_regression_intercept():
+    market = np.linspace(-0.03, 0.03, 12)
+    returns = 0.02 + 1.5 * market
+    weights = np.ones(12)
+
+    result = _rolling_hsigma_numba(
+        returns, market, window=12, half_life=63, weights=weights,
+    )
+
+    assert np.isclose(result[-1], 0.0, atol=1e-12)
+
+
+def test_latest_hsigma_removes_weighted_regression_intercept():
+    market = np.linspace(-0.03, 0.03, 12)
+    returns = (0.02 + 1.5 * market)[None, :]
+
+    result = _hsigma_latest(returns, market, window=12, half_life=63)
+
+    assert np.isclose(result[0], 0.0, atol=1e-12)
+
+
+def test_market_return_denominator_excludes_missing_returns():
+    prices = pl.DataFrame({
+        "date": ["2026-08-10", "2026-08-10"],
+        "daily_return": [0.01, np.nan],
+        "\u603b\u5e02\u503c": [1.0, 99.0],
+    })
+
+    result = _compute_market_returns(prices)
+
+    assert np.isclose(result["market_return"][0], 0.01)
 
 
 @pytest.fixture(scope="module")

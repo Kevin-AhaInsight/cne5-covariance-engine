@@ -204,7 +204,7 @@ def _rolling_hsigma_numba(
 
         if var_x > 1e-12:
             beta_est = cov / var_x
-            resid = y_v - beta_est * x_v
+            resid = (y_v - y_bar) - beta_est * (x_v - x_bar)
             resid_var = np.empty(len(resid), dtype=np.float64)
             resid_var[0] = resid[0] * resid[0]
             for j in range(1, len(resid)):
@@ -263,7 +263,7 @@ def _hsigma_latest(
 
         if var_x > 1e-12:
             beta_est = cov / var_x
-            resid = y_v - beta_est * x_v
+            resid = (y_v - y_bar) - beta_est * (x_v - x_bar)
             resid_var = np.empty(len(resid), dtype=np.float64)
             resid_var[0] = resid[0] * resid[0]
             for j in range(1, len(resid)):
@@ -1462,11 +1462,24 @@ def _compute_market_returns(price_df: pl.DataFrame) -> pl.DataFrame:
 
     Returns a DataFrame with columns ``date``, ``market_return``.
     """
+    valid = (
+        pl.col("daily_return").is_finite()
+        & pl.col("总市值").is_finite()
+        & (pl.col("总市值") > 0)
+    )
     return (
         price_df.group_by("date")
         .agg(
-            (pl.col("daily_return") * pl.col("总市值")).sum().alias("_ws"),
-            pl.col("总市值").sum().alias("_ms"),
+            pl.when(valid)
+            .then(pl.col("daily_return") * pl.col("总市值"))
+            .otherwise(0.0)
+            .sum()
+            .alias("_ws"),
+            pl.when(valid)
+            .then(pl.col("总市值"))
+            .otherwise(0.0)
+            .sum()
+            .alias("_ms"),
         )
         .with_columns((pl.col("_ws") / pl.col("_ms")).alias("market_return"))
         .select("date", "market_return")

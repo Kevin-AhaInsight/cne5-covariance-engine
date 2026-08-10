@@ -170,17 +170,10 @@ def compute_covariance(end_date: str) -> tuple[np.ndarray, np.ndarray, np.ndarra
         pl.col("total_market_cap").alias("总市值")
     )
 
-    # Cap-weighted market return  (CNE5: Beta regressor = excess over cap-weighted ESTU)
-    mkt_ret = (
-        price_sorted.group_by("date")
-        .agg(
-            (pl.col("daily_return") * pl.col("总市值")).sum().alias("_ws"),
-            pl.col("总市值").sum().alias("_ms"),
-        )
-        .with_columns((pl.col("_ws") / pl.col("_ms")).alias("market_return"))
-        .select("date", "market_return")
-        .sort("date")
-    )
+    # Cap-weighted market return (same valid stock set in both sums).
+    from covariance_engine.exposure import _compute_market_returns
+
+    mkt_ret = _compute_market_returns(price_sorted)
 
     N = len(stock_codes)
     T = price_sorted["date"].n_unique()
