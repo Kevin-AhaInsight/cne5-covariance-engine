@@ -175,3 +175,33 @@ Expected: all tests pass; serial and parallel Monte Carlo matrices are exactly e
 - [ ] **Step 5: Benchmark 100 simulations**
 
 Measure `n_workers=1` and `n_workers=4` after warm-up on a seeded `(504, 42)` matrix. Report both times and exact equality; do not encode a timing threshold in unit tests.
+
+### Task 5: Split quick, strict and comparison evaluation modes
+
+**Files:**
+- Modify: `covariance_engine/tests/test_evaluate_covariance.py`
+- Modify: `covariance_engine/tests/evaluate_covariance.py`
+
+- [ ] **Step 1: Add failing mode and stride tests**
+
+Assert that default `quick` uses daily exposure with stride 20, `strict` uses daily exposure with stride 1, and `compare` uses daily plus terminal exposure with stride 20. Exercise `_evaluate_model` on a small monkeypatched sample and assert the batch covariance and specific-risk estimators are called only on stride boundaries.
+
+- [ ] **Step 2: Implement mode configuration and held forecasts**
+
+Add an immutable `EVALUATION_MODES` mapping. Give `_evaluate_model` a `forecast_stride` argument; recompute sigma and all covariance variants only when `output_index % forecast_stride == 0`, otherwise reuse the last estimates while applying the correct daily exposure. In `main`, compute terminal factor returns only for `compare`.
+
+- [ ] **Step 3: Add failing checkpoint round-trip and mismatch tests**
+
+Save a small set of prediction arrays with a fingerprint, reload it, assert exact equality, then assert a mismatched fingerprint is rejected.
+
+- [ ] **Step 4: Implement strict atomic checkpoints**
+
+Hash mode, dates, codes, factor returns, specific returns, portfolios and methods. Save every 10 completed forecasts with `np.savez_compressed` to a temporary file and atomically replace the checkpoint. Resume from `completed`; delete the checkpoint only after the final strict report is written.
+
+- [ ] **Step 5: Update CLI and report separation**
+
+Add `--mode {quick,strict,compare}` with default `quick`. Write `quick_evaluation.json`, `strict_evaluation.json`, or `comparison_evaluation.json`; include mode, stride, models and `complete: true` in the report.
+
+- [ ] **Step 6: Verify**
+
+Run focused evaluator tests, then the full suite. Run `--mode quick` against real cache and record actual time. Do not start strict mode until quick output and checkpoint tests pass.
