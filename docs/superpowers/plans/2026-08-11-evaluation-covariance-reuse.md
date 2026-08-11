@@ -142,3 +142,36 @@ Expected: progress appears every 10 forecast days; `strict_evaluation.json` is p
 - [ ] **Step 5: Commit any plan tracking update only if needed**
 
 Do not commit generated caches or evaluation output unless already tracked by repository policy.
+
+### Task 4: Parallel Monte Carlo NW re-estimation
+
+**Files:**
+- Modify: `covariance_engine/tests/test_factor_cov.py`
+- Modify: `covariance_engine/utils/ewma.py`
+- Modify: `covariance_engine/factor_cov.py`
+
+- [ ] **Step 1: Write the failing serial/parallel equivalence test**
+
+Call `monte_carlo_oba` with the same covariance, returns, seed and simulation count using `n_workers=1` and `n_workers=4`. Require `np.testing.assert_array_equal` and add a rejection test for non-positive worker counts.
+
+- [ ] **Step 2: Run the test to verify RED**
+
+Run: `python -m pytest covariance_engine/tests/test_factor_cov.py -k "workers" -v`
+
+Expected: failure because `monte_carlo_oba` does not accept `n_workers`.
+
+- [ ] **Step 3: Release the GIL and parallelize deterministic estimates**
+
+Change `_nw_cov_numba` to `@njit(cache=True, nogil=True)`. Add `n_workers: int = 4` to `monte_carlo_oba`; generate simulated return matrices sequentially from the existing RNG, then use `ThreadPoolExecutor(max_workers=min(n_workers, n_simulations))` and ordered `map` to call `_estimate_raw_factor_cov`. Keep eigenfactor variance accumulation in original simulation order.
+
+- [ ] **Step 4: Run factor covariance and full tests**
+
+Run: `python -m pytest covariance_engine/tests/test_factor_cov.py -v`
+
+Run: `python -m pytest covariance_engine/tests/ -q`
+
+Expected: all tests pass; serial and parallel Monte Carlo matrices are exactly equal.
+
+- [ ] **Step 5: Benchmark 100 simulations**
+
+Measure `n_workers=1` and `n_workers=4` after warm-up on a seeded `(504, 42)` matrix. Report both times and exact equality; do not encode a timing threshold in unit tests.
