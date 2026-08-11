@@ -1,5 +1,8 @@
 # covariance_engine/factor_cov.py
 """Module 4: Factor covariance matrix estimation (Two-pass NW-EWMA + VRA + OBA)."""
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+
 import numpy as np
 from covariance_engine.utils.ewma import nw_adjusted_covariance, compute_decay_factor
 from covariance_engine.utils.matrix_utils import (
@@ -79,6 +82,7 @@ def monte_carlo_oba(
     n_simulations: int = 100,
     seed: int | None = 42,
     verbose: bool = False,
+    n_workers: int = 4,
 ) -> np.ndarray:
     """Monte Carlo eigenfactor risk adjustment (OBA).
 
@@ -103,6 +107,9 @@ def monte_carlo_oba(
     Returns:
         (K, K) bias-adjusted positive-definite covariance matrix.
     """
+    if n_workers <= 0:
+        raise ValueError(f"n_workers must be positive, got {n_workers}")
+
     # Ensure F_input is strictly PSD for multivariate_normal sampling.
     # Tiny negative eigenvalues can arise from numerical noise in correlation
     # extraction; flooring them to 0 before simulation is harmless.
@@ -120,20 +127,26 @@ def monte_carlo_oba(
 
     report_every = max(1, n_simulations // 5)
 
-    for m in range(n_simulations):
-        sim_returns = rng.multivariate_normal(np.zeros(K), F_psd, size=T)
-        F_sim, _vols_sim = _estimate_raw_factor_cov(
-            sim_returns,
-            vol_half_life=vol_half_life,
-            vol_nw_lags=vol_nw_lags,
-            corr_half_life=corr_half_life,
-            corr_nw_lags=corr_nw_lags,
-        )
-        for j in range(K):
-            sim_variances[m, j] = eigvecs[:, j] @ F_sim @ eigvecs[:, j]
+    simulated_returns = [
+        rng.multivariate_normal(np.zeros(K), F_psd, size=T)
+        for _ in range(n_simulations)
+    ]
+    estimate = partial(
+        _estimate_raw_factor_cov,
+        vol_half_life=vol_half_life,
+        vol_nw_lags=vol_nw_lags,
+        corr_half_life=corr_half_life,
+        corr_nw_lags=corr_nw_lags,
+    )
+    worker_count = min(n_workers, n_simulations)
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        estimates = executor.map(estimate, simulated_returns)
+        for m, (F_sim, _vols_sim) in enumerate(estimates):
+            for j in range(K):
+                sim_variances[m, j] = eigvecs[:, j] @ F_sim @ eigvecs[:, j]
 
-        if verbose and (m + 1) % report_every == 0:
-            print(f"         MC sim {m + 1}/{n_simulations}")
+            if verbose and (m + 1) % report_every == 0:
+                print(f"         MC sim {m + 1}/{n_simulations}")
 
     # Per-eigenfactor mean simulated variance
     mean_sim_var = np.mean(sim_variances, axis=0)

@@ -259,3 +259,27 @@ def test_factor_covariance_methods_estimates_raw_covariance_once(monkeypatch):
 
     assert set(result) == {"none", "eigenvalue_flooring", "monte_carlo"}
     assert calls == 1
+
+
+def test_monte_carlo_workers_preserve_exact_result():
+    rng = np.random.default_rng(20260811)
+    factor_returns = rng.normal(0, 0.01, (80, 4))
+    F_raw, _ = _estimate_raw_factor_cov(factor_returns)
+
+    serial = monte_carlo_oba(
+        F_raw, factor_returns, n_simulations=8, seed=42, n_workers=1,
+    )
+    parallel = monte_carlo_oba(
+        F_raw, factor_returns, n_simulations=8, seed=42, n_workers=4,
+    )
+
+    np.testing.assert_array_equal(parallel, serial)
+
+
+def test_monte_carlo_workers_must_be_positive():
+    factor_returns = np.ones((20, 2))
+
+    with pytest.raises(ValueError, match="n_workers must be positive"):
+        monte_carlo_oba(
+            np.eye(2), factor_returns, n_simulations=2, n_workers=0,
+        )

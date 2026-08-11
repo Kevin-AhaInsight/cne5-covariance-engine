@@ -102,7 +102,7 @@ def nw_adjusted_covariance(
     return _nw_cov_numba(arr, delta, nw_lags)
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nw_cov_numba(factor_returns: np.ndarray, delta: float, nw_lags: int) -> np.ndarray:
     T, K = factor_returns.shape
 
