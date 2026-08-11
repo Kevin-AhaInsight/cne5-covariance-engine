@@ -158,6 +158,98 @@ def monte_carlo_oba(
     return (F_adj + F_adj.T) / 2.0
 
 
+def _apply_oba(
+    F_vra: np.ndarray,
+    factor_returns: np.ndarray,
+    oba_method: str,
+    vol_half_life: int,
+    vol_nw_lags: int,
+    corr_half_life: int,
+    corr_nw_lags: int,
+    n_simulations: int,
+    floor_ratio: float,
+    seed: int | None,
+    verbose: bool,
+    max_condition_number: float,
+) -> np.ndarray:
+    if oba_method == "monte_carlo":
+        F_final = monte_carlo_oba(
+            F_vra,
+            factor_returns,
+            vol_half_life=vol_half_life,
+            vol_nw_lags=vol_nw_lags,
+            corr_half_life=corr_half_life,
+            corr_nw_lags=corr_nw_lags,
+            n_simulations=n_simulations,
+            seed=seed,
+            verbose=verbose,
+        )
+        eigenvalues, eigenvectors = np.linalg.eigh(F_final)
+        largest = float(eigenvalues[-1])
+        floor = largest / max_condition_number
+        if eigenvalues[0] < floor:
+            F_final = eigenvectors @ np.diag(
+                np.maximum(eigenvalues, floor)
+            ) @ eigenvectors.T
+            F_final = (F_final + F_final.T) / 2.0
+    elif oba_method == "eigenvalue_flooring":
+        F_final = eigenvalue_flooring(F_vra, floor_ratio=floor_ratio)
+    elif oba_method == "none":
+        F_final = F_vra
+    else:
+        raise ValueError(
+            f"Unknown oba_method {oba_method!r}; "
+            f"expected 'monte_carlo', 'eigenvalue_flooring', or 'none'"
+        )
+    return F_final
+
+
+def compute_factor_covariance_methods(
+    factor_returns: np.ndarray,
+    methods: tuple[str, ...] = ("monte_carlo",),
+    vol_half_life: int = 84,
+    vol_nw_lags: int = 5,
+    corr_half_life: int = 504,
+    corr_nw_lags: int = 2,
+    vra_half_life: int = 42,
+    n_simulations: int = 100,
+    floor_ratio: float = 0.01,
+    seed: int | None = 42,
+    verbose: bool = False,
+    max_condition_number: float = 1e6,
+) -> dict[str, np.ndarray]:
+    """Compute several OBA variants from one NW-EWMA and VRA estimate."""
+    F_raw, vols = _estimate_raw_factor_cov(
+        factor_returns,
+        vol_half_life=vol_half_life,
+        vol_nw_lags=vol_nw_lags,
+        corr_half_life=corr_half_life,
+        corr_nw_lags=corr_nw_lags,
+    )
+    m_t = compute_vra_multiplier(
+        factor_returns, vols, half_life=vra_half_life,
+    )
+    F_vra = (m_t ** 2) * F_raw
+
+    return {
+        method: _apply_oba(
+            F_vra,
+            factor_returns,
+            method,
+            vol_half_life,
+            vol_nw_lags,
+            corr_half_life,
+            corr_nw_lags,
+            n_simulations,
+            floor_ratio,
+            seed,
+            verbose,
+            max_condition_number,
+        )
+        for method in methods
+    }
+
+
 def compute_factor_covariance(
     factor_returns: np.ndarray,
     vol_half_life: int = 84,
@@ -215,35 +307,19 @@ def compute_factor_covariance(
     m_t = compute_vra_multiplier(factor_returns, vols, half_life=vra_half_life)
     F_vra = (m_t ** 2) * F_raw
 
-    # --- OBA ---
-    if oba_method == "monte_carlo":
-        F_final = monte_carlo_oba(
-            F_vra,
-            factor_returns,
-            vol_half_life=vol_half_life,
-            vol_nw_lags=vol_nw_lags,
-            corr_half_life=corr_half_life,
-            corr_nw_lags=corr_nw_lags,
-            n_simulations=n_simulations,
-            seed=seed,
-            verbose=verbose,
-        )
-        eigenvalues, eigenvectors = np.linalg.eigh(F_final)
-        largest = float(eigenvalues[-1])
-        floor = largest / max_condition_number
-        if eigenvalues[0] < floor:
-            F_final = eigenvectors @ np.diag(
-                np.maximum(eigenvalues, floor)
-            ) @ eigenvectors.T
-            F_final = (F_final + F_final.T) / 2.0
-    elif oba_method == "eigenvalue_flooring":
-        F_final = eigenvalue_flooring(F_vra, floor_ratio=floor_ratio)
-    elif oba_method == "none":
-        F_final = F_vra
-    else:
-        raise ValueError(
-            f"Unknown oba_method {oba_method!r}; "
-            f"expected 'monte_carlo', 'eigenvalue_flooring', or 'none'"
-        )
+    F_final = _apply_oba(
+        F_vra,
+        factor_returns,
+        oba_method,
+        vol_half_life,
+        vol_nw_lags,
+        corr_half_life,
+        corr_nw_lags,
+        n_simulations,
+        floor_ratio,
+        seed,
+        verbose,
+        max_condition_number,
+    )
 
     return F_final

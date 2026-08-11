@@ -5,6 +5,7 @@ import pytest
 import covariance_engine.factor_cov as factor_cov
 from covariance_engine.factor_cov import (
     compute_factor_covariance,
+    compute_factor_covariance_methods,
     compute_vra_multiplier,
     monte_carlo_oba,
     _estimate_raw_factor_cov,
@@ -211,3 +212,50 @@ def test_no_oba_returns_vra_adjusted_raw_covariance(monkeypatch):
     result = compute_factor_covariance(np.ones((10, 2)), oba_method="none")
 
     np.testing.assert_allclose(result, 4.0 * np.eye(2))
+
+
+def test_factor_covariance_methods_match_single_method_calls():
+    rng = np.random.default_rng(20260811)
+    factor_returns = rng.normal(0, 0.01, (80, 4))
+    methods = ("none", "eigenvalue_flooring", "monte_carlo")
+
+    combined = compute_factor_covariance_methods(
+        factor_returns,
+        methods=methods,
+        n_simulations=5,
+        seed=42,
+    )
+
+    for method in methods:
+        separate = compute_factor_covariance(
+            factor_returns,
+            oba_method=method,
+            n_simulations=5,
+            seed=42,
+        )
+        np.testing.assert_array_equal(combined[method], separate)
+
+
+def test_factor_covariance_methods_estimates_raw_covariance_once(monkeypatch):
+    calls = 0
+
+    def estimate_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return np.eye(2), np.ones(2)
+
+    monkeypatch.setattr(factor_cov, "_estimate_raw_factor_cov", estimate_once)
+    monkeypatch.setattr(
+        factor_cov, "compute_vra_multiplier", lambda *args, **kwargs: 1.0,
+    )
+    monkeypatch.setattr(
+        factor_cov, "monte_carlo_oba", lambda covariance, *args, **kwargs: covariance,
+    )
+
+    result = compute_factor_covariance_methods(
+        np.ones((10, 2)),
+        methods=("none", "eigenvalue_flooring", "monte_carlo"),
+    )
+
+    assert set(result) == {"none", "eigenvalue_flooring", "monte_carlo"}
+    assert calls == 1
