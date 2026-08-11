@@ -330,6 +330,9 @@ def _evaluate_model(
     from covariance_engine.factor_cov import compute_factor_covariance_methods
     from covariance_engine.specific_risk import compute_specific_risk
 
+    if forecast_stride <= 0:
+        raise ValueError("forecast_stride must be positive")
+
     forecast_dates = dates[RISK_LOOKBACK:]
     result = {
         "name": name, "dates": forecast_dates,
@@ -363,6 +366,8 @@ def _evaluate_model(
             predicted_specific = restored["predicted_specific"]
             print(f"{name}: resumed {start_index}/{total_forecasts}", flush=True)
 
+    sigma = None
+    factor_covariances = None
     started = time.perf_counter()
     for output_index in range(start_index, total_forecasts):
         t = RISK_LOOKBACK + output_index
@@ -370,7 +375,7 @@ def _evaluate_model(
             (fixed_X, fixed_caps) if fixed_X is not None
             else _aligned_day(archive_root, dates[t - 1], codes)
         )
-        if output_index % forecast_stride == 0:
+        if factor_covariances is None or output_index % forecast_stride == 0:
             history_valid = ~np.all(~np.isfinite(factor_returns[:t]), axis=1)
             factor_history = factor_returns[:t][history_valid]
             if len(factor_history) < RISK_LOOKBACK:

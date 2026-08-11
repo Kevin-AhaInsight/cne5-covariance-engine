@@ -353,3 +353,49 @@ def test_evaluation_modes_write_separate_report_paths(tmp_path):
     assert evaluator._report_path(tmp_path, "compare").name == (
         "comparison_evaluation.json"
     )
+
+
+def test_stride_mode_retries_until_first_valid_risk_forecast(
+    monkeypatch, tmp_path,
+):
+    import covariance_engine.factor_cov as factor_cov
+    import covariance_engine.specific_risk as specific_risk
+
+    factor_calls = 0
+
+    def batch(factor_returns, methods, **kwargs):
+        nonlocal factor_calls
+        factor_calls += 1
+        return {method: np.eye(2) for method in methods}
+
+    monkeypatch.setattr(evaluator, "RISK_LOOKBACK", 2)
+    monkeypatch.setattr(factor_cov, "compute_factor_covariance_methods", batch)
+    monkeypatch.setattr(
+        specific_risk,
+        "compute_specific_risk",
+        lambda returns, caps: np.full(3, 0.1),
+    )
+    factor_returns = np.array([
+        [np.nan, np.nan],
+        [np.nan, np.nan],
+        [0.01, 0.01],
+        [0.01, 0.01],
+        [0.01, 0.01],
+        [0.01, 0.01],
+    ])
+
+    evaluator._evaluate_model(
+        "test",
+        returns=np.full((6, 3), 0.01),
+        factor_returns=factor_returns,
+        specific_returns=np.full((6, 3), 0.01),
+        dates=["d0", "d1", "d2", "d3", "d4", "d5"],
+        codes=["a", "b", "c"],
+        archive_root=tmp_path,
+        portfolios=np.array([[0.2, 0.3, 0.5]]),
+        fixed_X=np.ones((3, 2)),
+        fixed_caps=np.ones(3),
+        forecast_stride=20,
+    )
+
+    assert factor_calls == 1

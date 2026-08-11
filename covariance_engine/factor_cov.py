@@ -103,6 +103,7 @@ def monte_carlo_oba(
         corr_half_life, corr_nw_lags: Correlation-pass NW-EWMA parameters.
         n_simulations: Number of Monte Carlo replications (≥ 50 recommended).
         seed: RNG seed for reproducibility.
+        n_workers: Number of threads used for covariance re-estimation.
 
     Returns:
         (K, K) bias-adjusted positive-definite covariance matrix.
