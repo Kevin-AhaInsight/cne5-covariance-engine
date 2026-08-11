@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -219,6 +220,17 @@ def _portfolio_definitions(
     return matrix, labels
 
 
+def _progress_message(
+    name: str, completed: int, total: int, elapsed: float,
+) -> str:
+    fraction = completed / total
+    eta = elapsed / completed * (total - completed)
+    return (
+        f"{name}: {completed}/{total} ({fraction:.1%}) "
+        f"elapsed={elapsed / 60:.1f}m ETA={eta / 60:.1f}m"
+    )
+
+
 def _evaluate_model(
     name: str,
     returns: np.ndarray,
@@ -231,7 +243,7 @@ def _evaluate_model(
     fixed_X: np.ndarray | None = None,
     fixed_caps: np.ndarray | None = None,
 ) -> dict:
-    from covariance_engine.factor_cov import compute_factor_covariance
+    from covariance_engine.factor_cov import compute_factor_covariance_methods
     from covariance_engine.specific_risk import compute_specific_risk
 
     forecast_dates = dates[RISK_LOOKBACK:]
@@ -252,6 +264,8 @@ def _evaluate_model(
     }
     predicted_specific = np.full_like(realized_specific, np.nan)
 
+    total_forecasts = len(dates) - RISK_LOOKBACK
+    started = time.perf_counter()
     for output_index, t in enumerate(range(RISK_LOOKBACK, len(dates))):
         history_valid = ~np.all(~np.isfinite(factor_returns[:t]), axis=1)
         factor_history = factor_returns[:t][history_valid]
@@ -264,11 +278,15 @@ def _evaluate_model(
         sigma = compute_specific_risk(specific_returns[:t], caps_t)
         predicted_specific[output_index] = sigma
         portfolio_specific = (portfolios ** 2) @ (sigma ** 2)
+        factor_covariances = compute_factor_covariance_methods(
+            factor_history,
+            methods=OBA_METHODS,
+            n_simulations=100,
+            seed=42,
+            verbose=False,
+        )
         for method in OBA_METHODS:
-            F = compute_factor_covariance(
-                factor_history, oba_method=method,
-                n_simulations=100, seed=42, verbose=False,
-            )
+            F = factor_covariances[method]
             predicted_factor[method][output_index] = np.sqrt(
                 np.maximum(np.diag(F), 0.0)
             )
@@ -277,6 +295,12 @@ def _evaluate_model(
             predicted_portfolio[method][output_index] = np.sqrt(
                 np.maximum(systematic + portfolio_specific, 0.0)
             )
+        completed = output_index + 1
+        if completed % 10 == 0 or completed == total_forecasts:
+            print(_progress_message(
+                name, completed, total_forecasts,
+                time.perf_counter() - started,
+            ), flush=True)
 
     result["specific"] = _summarize(
         rolling_bias_stats(realized_specific, predicted_specific)

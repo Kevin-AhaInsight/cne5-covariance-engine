@@ -115,3 +115,51 @@ def test_bias_statistic_detects_over_and_under_scaled_forecasts():
 
     assert np.mean(over["mean_bias"]) < np.mean(correct["mean_bias"])
     assert np.mean(under["mean_bias"]) > np.mean(correct["mean_bias"])
+
+
+def test_progress_message_reports_elapsed_and_eta():
+    assert evaluator._progress_message("daily_exposure", 10, 25, 120.0) == (
+        "daily_exposure: 10/25 (40.0%) elapsed=2.0m ETA=3.0m"
+    )
+
+
+def test_evaluate_model_uses_one_multi_method_call_per_forecast(
+    monkeypatch, tmp_path,
+):
+    import covariance_engine.factor_cov as factor_cov
+    import covariance_engine.specific_risk as specific_risk
+
+    batch_calls = 0
+
+    def batch(factor_returns, methods, **kwargs):
+        nonlocal batch_calls
+        batch_calls += 1
+        return {method: np.eye(2) for method in methods}
+
+    monkeypatch.setattr(evaluator, "RISK_LOOKBACK", 2)
+    monkeypatch.setattr(factor_cov, "compute_factor_covariance_methods", batch)
+    monkeypatch.setattr(
+        factor_cov,
+        "compute_factor_covariance",
+        lambda *args, **kwargs: pytest.fail("single-method estimator was called"),
+    )
+    monkeypatch.setattr(
+        specific_risk,
+        "compute_specific_risk",
+        lambda returns, caps: np.full(3, 0.1),
+    )
+
+    evaluator._evaluate_model(
+        "test",
+        returns=np.full((4, 3), 0.01),
+        factor_returns=np.full((4, 2), 0.01),
+        specific_returns=np.full((4, 3), 0.01),
+        dates=["d0", "d1", "d2", "d3"],
+        codes=["a", "b", "c"],
+        archive_root=tmp_path,
+        portfolios=np.array([[0.2, 0.3, 0.5]]),
+        fixed_X=np.ones((3, 2)),
+        fixed_caps=np.ones(3),
+    )
+
+    assert batch_calls == 2
