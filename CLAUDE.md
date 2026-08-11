@@ -83,11 +83,13 @@ python -m pytest covariance_engine/tests/test_exposure.py -v
 python -m pytest covariance_engine/tests/test_factor_cov.py -v
 python -m pytest covariance_engine/tests/test_data_loader.py -v
 
-# 原有 CNE5 风格质量基准（只读缓存）
+# CNE5D质量评估（默认quick；strict必须显式指定）
 python covariance_engine/tests/evaluate_covariance.py
+python covariance_engine/tests/evaluate_covariance.py --mode strict
+python covariance_engine/tests/evaluate_covariance.py --mode compare
 ```
 
-当前测试套件为 184 项。主目录和安装库最近一次完整运行结果均为 `184 passed`；暴露
+当前测试套件为 231 项。主目录最近一次完整运行结果为 `231 passed`；暴露
 测试的退化合成列可能产生 NumPy warning，但不代表管道失败。
 
 首次在 5,121 只股票缓存上建立 757 日 proxy 暴露归档并跑完整管道，实测约
@@ -100,16 +102,18 @@ python covariance_engine/tests/evaluate_covariance.py
 mean；另保留未平滑的 252 日长期校准诊断，二者不得混用。固定事前组合遇到个股
 缺失收益时按 0 处理，不按当日可用股票重归一化。
 
-最新 daily-exposure、无 OBA 的 253 日滚动预测实测约 1,053 秒：
+默认`quick`使用daily exposure、20日风险重估步长和三种OBA；最新253日真实缓存运行
+耗时478.7秒。MC OBA结果为：
 
 | 项目 | Mean Bias | MRAD | P5 | P95 |
 |---|---:|---:|---:|---:|
-| 因子协方差 | 1.041 | 0.279 | 0.589 | 1.611 |
-| 特质风险 | 0.937 | 0.410 | 0.368 | 1.951 |
-| 固定权重组合 | 0.982 | 0.203 | 0.636 | 1.389 |
+| 因子协方差 | 1.060 | 0.284 | 0.618 | 1.656 |
+| 特质风险 | 0.966 | 0.430 | 0.368 | 2.058 |
+| 固定权重组合 | 0.990 | 0.207 | 0.641 | 1.414 |
 
-三种 OBA 的完整滚动比较因 756 个因子收益日全部有效，当前会超过 20 分钟；不要再
-沿用旧的 576 秒估计。最近一次真实 proxy 管道输出：暴露 `5076×42`，F 条件数
+`strict`只跑当前daily-exposure模型并逐日重估，4线程MC逐元素保持一致，每10日保存
+断点；按实测分段推算当前缓存约56分钟。`compare`以20日步长比较新旧暴露。quick和
+compare结果不得当作严格逐日评级。最近一次真实 proxy 管道输出：暴露 `5076×42`，F 条件数
 `1714`、股票协方差条件数 `37867`，均为 PSD。单只股票特质方差占比均值约
 `60.2%`，等权 5,076 股票组合为 `0.074%`，后者低是分散化结果，不是特质风险消失。
 
