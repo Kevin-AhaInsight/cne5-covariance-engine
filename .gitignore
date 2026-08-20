@@ -39,3 +39,6 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
+
+# MSCI reference materials (copyrighted, kept local only)
+CNE5参考资料/
