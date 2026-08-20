@@ -1,13 +1,25 @@
 """Tests for Module 5: Specific risk estimation."""
+import inspect
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 from covariance_engine.specific_risk import (
     _vra_adjustment,
     bayesian_shrinkage,
     compute_specific_risk,
 )
+
+
+def test_specific_risk_production_half_life_is_21_days():
+    default = inspect.signature(compute_specific_risk).parameters["vol_half_life"].default
+    config_path = Path(__file__).parents[1] / "config.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+
+    assert default == 21
+    assert config["specific_risk"]["volatility_half_life"] == 21
 
 
 def test_specific_vra_ignores_fully_missing_days_without_warning():

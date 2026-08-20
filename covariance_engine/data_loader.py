@@ -284,28 +284,25 @@ class DataLoader:
         )
 
     def _finalize_price_returns(self, frame: pl.DataFrame) -> pl.DataFrame:
-        """Apply sparse corrections and enforce return-data quality gates."""
-        from covariance_engine.return_quality import sanitize_price_returns
+        """Enforce local return-data quality gates without network access."""
+        from covariance_engine.return_quality import evaluate_return_quality
 
-        corrections_path = os.path.join(
-            self._project_root,
-            "data",
-            "reference",
-            "return_corrections.parquet",
-        )
-        corrected, metrics = sanitize_price_returns(
+        config = self.config["return_quality"]
+        metrics = evaluate_return_quality(
             frame,
-            corrections_path=corrections_path,
-            config=self.config["return_quality"],
+            lookback_days=config["risk_lookback_days"],
+            warning_ratio=config["valid_coverage_warning"],
+            severe_ratio=config["valid_coverage_severe"],
+            latest_row_ratio=config["latest_row_coverage_severe"],
+            baseline_days=config["latest_row_baseline_days"],
         )
         print(
             "  Return quality: "
-            f"suspected={metrics['suspected']}, "
-            f"verified={metrics['verified']}, "
-            f"unresolved={metrics['unresolved']}, "
+            f"minimum_coverage={metrics['minimum_valid_return_ratio']:.1%}, "
+            f"latest_coverage={metrics['latest_row_coverage']:.1%}, "
             f"status={metrics['status']}"
         )
-        return corrected
+        return frame
 
     # ------------------------------------------------------------------
     # Data filtering

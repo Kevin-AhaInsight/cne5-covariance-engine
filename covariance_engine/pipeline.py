@@ -328,7 +328,16 @@ def compute_covariance(end_date: str) -> tuple[np.ndarray, np.ndarray, np.ndarra
     print(f"\n  [5/6] Estimating specific risk...")
     t0 = time.perf_counter()
 
-    sigma = compute_specific_risk(sr_valid, mcap_arr)
+    specific_risk_config = loader.config["specific_risk"]
+    sigma = compute_specific_risk(
+        sr_valid,
+        mcap_arr,
+        vol_half_life=specific_risk_config["volatility_half_life"],
+        nw_lags=specific_risk_config["nw_lags"],
+        nw_half_life=specific_risk_config["nw_half_life"],
+        bayesian_q=specific_risk_config["bayesian_shrinkage"],
+        vra_half_life=specific_risk_config["vra_half_life"],
+    )
     if not np.isfinite(sigma).all() or np.any(sigma <= 0):
         raise RiskModelNumericalError(
             "specific risk contains non-finite or non-positive estimates"

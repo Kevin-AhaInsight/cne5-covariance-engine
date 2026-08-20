@@ -138,7 +138,7 @@ Dependencies: numpy, scipy, numba, polars, akshare, aiohttp-socks, py-mini-racer
 python -m pytest covariance_engine/tests/ -v
 ```
 
-The current suite contains 184 tests. The exposure tests may emit NumPy
+The current suite contains 211 tests. The exposure tests may emit NumPy
 warnings for intentionally degenerate synthetic columns; these are expected
 test fixtures, not pipeline failures.
 
@@ -149,21 +149,44 @@ The corrected CNE5D benchmark uses a 12-trading-day Bias Statistic and a
 is retained as a long-horizon calibration diagnostic and must not be compared
 directly with the CNE5D white-paper table.
 
-The latest daily-exposure cached run covers 253 one-day-ahead forecasts. The
-no-OBA rolling baseline took 1,053s and reported:
+The evaluator has three explicit modes:
+
+```bash
+python covariance_engine/tests/evaluate_covariance.py                # quick
+python covariance_engine/tests/evaluate_covariance.py --mode strict  # daily
+python covariance_engine/tests/evaluate_covariance.py --mode compare # old/new
+```
+
+`quick` is the safe default: daily exposure, a 20-day risk re-estimation
+stride, and all three OBA methods. The latest corrected-return cached run used
+the former 84-day specific-risk half-life, covered 253 one-day-ahead forecasts
+in 478.7s, and reported:
 
 | Test | Mean Bias | MRAD | P5 | P95 |
 |------|----------:|-----:|---:|----:|
-| Factor covariance | 1.041 | 0.279 | 0.589 | 1.611 |
-| Specific risk | 0.937 | 0.410 | 0.368 | 1.951 |
-| Fixed-weight portfolios | 0.982 | 0.203 | 0.636 | 1.389 |
+| Factor covariance (MC OBA) | 1.060 | 0.284 | 0.618 | 1.656 |
+| Specific risk | 0.966 | 0.430 | 0.368 | 2.058 |
+| Fixed-weight portfolios (MC OBA) | 0.990 | 0.207 | 0.641 | 1.414 |
 
 Missing stock returns are treated as zero for fixed ex-ante portfolios. The
-full three-method rolling OBA comparison now exceeds 20 minutes because all
-756 factor-return days are valid; terminal production MC OBA is still tested
-by the real cached pipeline. Proxy-mode results remain partial point-in-time
+`strict` evaluates only the current daily-exposure model on every forecast day
+and checkpoints every 10 days; the measured quick components imply about 56
+minutes for the current cache. `compare` evaluates daily and terminal exposure
+with a 20-day stride. Quick and comparison results are diagnostic and must not
+be reported as strict daily results. Proxy-mode results remain partial point-in-time
 because historical shares, industry membership and delisted stocks are not
 fully point-in-time reconstructed.
+
+Detailed attribution of specific-risk MRAD, half-life sensitivity,
+Newey-West short-history instability, and unadjusted ex-rights returns is in
+[`docs/diagnostics/2026-08-10-specific-risk-and-return-data-diagnosis.md`](docs/diagnostics/2026-08-10-specific-risk-and-return-data-diagnosis.md).
+
+The legacy sparse ex-rights detector, correction audit, adjusted-history
+download, and its extra Sina proxy test were removed from production on
+2026-08-11. Previously corrected historical returns remain materialized in the
+price cache; newly fetched rows are not automatically adjusted for ex-rights
+events. The local return-coverage gate remains active and performs no network
+requests.
 
 ## Parameters
 
@@ -177,7 +200,7 @@ All model parameters in `covariance_engine/config.yaml`:
 | Factor corr half-life τ₂ | 504 days |
 | NW corr lags L₂ | 2 days |
 | VRA half-life | 42 days |
-| Specific risk EWMA half-life | 84 days |
+| Specific risk EWMA half-life | 21 days |
 | Specific risk NW lags/half-life | 5 / 252 days |
 | Bayesian shrinkage q | 0.25 |
 | OBA method | Monte Carlo (100 simulations) |

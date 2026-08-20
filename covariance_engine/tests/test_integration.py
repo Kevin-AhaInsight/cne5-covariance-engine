@@ -43,11 +43,29 @@ def test_production_pipeline_has_no_terminal_exposure_or_zero_fill_fallback():
     assert "historical fundamentals are required" in source
 
 
+def test_production_price_finalizer_has_no_sparse_adjustment_network_path():
+    from covariance_engine.data_loader import DataLoader
+
+    finalizer_source = inspect.getsource(DataLoader._finalize_price_returns)
+    sina_source = Path(pipeline.__file__).with_name("sina_loader.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert "evaluate_return_quality" in finalizer_source
+    assert "sanitize_price_returns" not in finalizer_source
+    assert "return_corrections.parquet" not in finalizer_source
+    assert "Testing Sina proxies for" not in sina_source
+    assert "qianfuquan" not in sina_source
+
+
 def test_pipeline_passes_raw_market_cap_to_risk_estimators():
     source = inspect.getsource(pipeline.compute_covariance)
 
     assert "ret_pivot, dates_list, regression_codes, archive_root" in source
-    assert "compute_specific_risk(sr_valid, mcap_arr)" in source
+    assert "sigma = compute_specific_risk(" in source
+    assert "mcap_arr," in source
+    assert 'specific_risk_config = loader.config["specific_risk"]' in source
+    assert 'vol_half_life=specific_risk_config["volatility_half_life"]' in source
     assert "sr_valid[-252:]" not in source
     assert "weights = np.sqrt(np.maximum(mcap_arr, 0))" not in source
     assert "stock_codes = latest_exposure.codes" in source

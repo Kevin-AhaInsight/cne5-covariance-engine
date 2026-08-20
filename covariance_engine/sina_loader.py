@@ -12,15 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import re
 import sys
 import time
-from pathlib import Path
 from typing import Optional
 
 import aiohttp
-import numpy as np
 import polars as pl
 from aiohttp_socks import ProxyConnector
 from py_mini_racer import MiniRacer
@@ -30,7 +26,6 @@ if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 KL_URL = "https://finance.sina.com.cn/realstock/company/{}/hisdata_klc2/klc_kl.js"
-QFQ_URL = "https://finance.sina.com.cn/realstock/company/{}/qianfuquan.js"
 
 SCHEMA = {
     "code": pl.Utf8, "date": pl.Utf8,
@@ -38,35 +33,6 @@ SCHEMA = {
     "close": pl.Float64, "preclose": pl.Float64,
     "volume": pl.Float64, "amount": pl.Float64,
 }
-
-ADJUSTED_SCHEMA = {
-    "code": pl.Utf8,
-    "date": pl.Utf8,
-    "adjusted_close": pl.Float64,
-}
-
-
-def parse_sina_adjusted_closes(text: str, code: str) -> pl.DataFrame:
-    """Parse Sina's qianfuquan.js date-to-adjusted-close payload."""
-    rows = []
-    pattern = re.compile(
-        r"_(\d{4})_(\d{2})_(\d{2}):\"([^\"]+)\""
-    )
-    for year, month, day, value in pattern.findall(text):
-        try:
-            adjusted_close = float(value)
-        except ValueError:
-            continue
-        if np.isfinite(adjusted_close) and adjusted_close > 0:
-            rows.append({
-                "code": code,
-                "date": f"{year}-{month}-{day}",
-                "adjusted_close": adjusted_close,
-            })
-    if not rows:
-        return pl.DataFrame(schema=ADJUSTED_SCHEMA)
-    return pl.DataFrame(rows, schema=ADJUSTED_SCHEMA).sort("date")
-
 
 def load_proxies(scores_path: str) -> list[str]:
     """Load SOCKS5 proxy URLs sorted by general score (best first)."""
@@ -172,109 +138,6 @@ async def _fetch_one(code: str, session: aiohttp.ClientSession) -> list[dict]:
         return rows
     except Exception:
         return []
-
-
-async def _fetch_one_adjusted(
-    code: str,
-    session: aiohttp.ClientSession,
-) -> pl.DataFrame:
-    """Fetch and parse one Sina forward-adjusted close history."""
-    sina_code = code.replace(".", "")
-    try:
-        async with session.get(QFQ_URL.format(sina_code)) as response:
-            if response.status != 200:
-                return pl.DataFrame(schema=ADJUSTED_SCHEMA)
-            text = await response.text()
-        return parse_sina_adjusted_closes(text, code)
-    except Exception:
-        return pl.DataFrame(schema=ADJUSTED_SCHEMA)
-
-
-def _adjusted_cache_path(cache_dir: Path, code: str) -> Path:
-    return cache_dir / f"{code.split('.')[-1]}.parquet"
-
-
-def _adjusted_cache_valid(path: Path) -> bool:
-    if not path.exists():
-        return False
-    try:
-        frame = pl.read_parquet(path, columns=["date", "adjusted_close"])
-    except (OSError, pl.exceptions.PolarsError):
-        return False
-    return frame.height > 1 and frame["adjusted_close"].is_finite().all()
-
-
-def _write_adjusted_cache(path: Path, frame: pl.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    try:
-        frame.write_parquet(temporary, compression="zstd")
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-
-
-async def _fetch_all_adjusted(
-    codes: list[str],
-    proxies: list[str],
-    cache_dir: Path,
-    *,
-    concurrency: int,
-    completed_before: int,
-    total_codes: int,
-) -> list[str]:
-    """Fetch adjusted histories concurrently and checkpoint each stock."""
-    semaphore = asyncio.Semaphore(concurrency)
-    sessions = {}
-    for proxy in proxies:
-        connector = ProxyConnector.from_url(proxy)
-        timeout = aiohttp.ClientTimeout(total=25, connect=10)
-        sessions[proxy] = aiohttp.ClientSession(
-            connector=connector, timeout=timeout,
-        )
-    proxy_count = len(proxies)
-    try:
-        async def worker(index: int, code: str):
-            async with semaphore:
-                for attempt in range(3):
-                    proxy = proxies[(index + attempt) % proxy_count]
-                    frame = await _fetch_one_adjusted(code, sessions[proxy])
-                    if not frame.is_empty():
-                        return code, frame
-                return code, pl.DataFrame(schema=ADJUSTED_SCHEMA)
-
-        tasks = [
-            asyncio.create_task(worker(index, code))
-            for index, code in enumerate(codes)
-        ]
-        failures = []
-        saved = 0
-        started = time.perf_counter()
-        for processed, task in enumerate(asyncio.as_completed(tasks), start=1):
-            code, frame = await task
-            if frame.is_empty():
-                failures.append(code)
-            else:
-                _write_adjusted_cache(
-                    _adjusted_cache_path(cache_dir, code), frame,
-                )
-                saved += 1
-            completed = completed_before + processed
-            if processed % 25 == 0 or processed == len(codes):
-                elapsed = time.perf_counter() - started
-                remaining = len(codes) - processed
-                eta = elapsed / processed * remaining if processed else 0.0
-                print(
-                    f"  Sina adjusted: {completed}/{total_codes} codes, "
-                    f"{saved} saved this run, {len(failures)} failed, "
-                    f"ETA {eta / 60.0:.1f} min",
-                    flush=True,
-                )
-        return failures
-    finally:
-        for session in sessions.values():
-            await session.close()
 
 
 async def _fetch_all(
@@ -401,58 +264,3 @@ def fetch_sina_klines(
 
     df = pl.DataFrame(rows, schema=SCHEMA)
     return df.with_columns(pl.lit(None).cast(pl.Float64).alias("turn"))
-
-
-def fetch_sina_adjusted_closes(
-    codes: list[str],
-    scores_path: str,
-    cache_dir: str | Path,
-    *,
-    concurrency: int = 15,
-    min_proxies: int = 5,
-) -> dict[str, int]:
-    """Fetch resumable per-stock Sina qianfuquan close histories."""
-    target_dir = Path(cache_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    unique_codes = sorted(set(codes))
-    pending = [
-        code for code in unique_codes
-        if not _adjusted_cache_valid(_adjusted_cache_path(target_dir, code))
-    ]
-    completed_before = len(unique_codes) - len(pending)
-    if not pending:
-        print(
-            f"  Sina adjusted: {len(unique_codes)}/{len(unique_codes)} codes "
-            "restored from checkpoint",
-            flush=True,
-        )
-        return {"total": len(unique_codes), "saved": len(unique_codes), "failed": 0}
-
-    proxies = load_proxies(scores_path)
-    print(f"Testing Sina proxies for {len(pending)} adjusted histories...")
-    working = asyncio.run(_test_proxies(proxies))
-    if len(working) < min_proxies:
-        raise RuntimeError(
-            f"Need {min_proxies} working Sina proxies, got {len(working)}"
-        )
-    print(
-        f"  {len(working)} working; fetching with {concurrency} concurrent",
-        flush=True,
-    )
-    failures = asyncio.run(_fetch_all_adjusted(
-        pending,
-        working,
-        target_dir,
-        concurrency=concurrency,
-        completed_before=completed_before,
-        total_codes=len(unique_codes),
-    ))
-    saved = sum(
-        _adjusted_cache_valid(_adjusted_cache_path(target_dir, code))
-        for code in unique_codes
-    )
-    return {
-        "total": len(unique_codes),
-        "saved": int(saved),
-        "failed": len(failures),
-    }

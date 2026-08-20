@@ -1,7 +1,7 @@
 """Module 5: Specific (idiosyncratic) risk estimation.
 
 Pipeline:
-    1. EWMA volatility per stock (half_life=84)
+    1. EWMA volatility per stock (half_life=21)
     2. Newey-West autocorrelation adjustment (half_life=252, lags=5)
     3. Bayesian Shrinkage toward group means (q=0.25, n_groups=10)
     4. Volatility Regime Adjustment (half_life=42)
@@ -294,7 +294,7 @@ def bayesian_shrinkage(
 def compute_specific_risk(
     specific_returns: np.ndarray,
     market_caps: np.ndarray,
-    vol_half_life: int = 84,
+    vol_half_life: int = 21,
     nw_lags: int = 5,
     nw_half_life: int = 252,
     bayesian_q: float = 0.25,
@@ -315,7 +315,7 @@ def compute_specific_risk(
     Args:
         specific_returns: (T, N) array of daily specific returns.
         market_caps: (N,) array of market capitalisations.
-        vol_half_life: EWMA half-life for volatility (default 84).
+        vol_half_life: EWMA half-life for volatility (default 21).
         nw_lags: Newey-West lags (default 5).
         nw_half_life: Newey-West EWMA half-life (default 252).
         bayesian_q: Bayesian shrinkage parameter (default 0.25).

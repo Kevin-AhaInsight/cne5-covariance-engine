@@ -7,15 +7,6 @@ data:
   sina_concurrency: 15            # simultaneous Sina HTTP connections
 
 return_quality:
-  min_prior_observations: 60
-  suspicious_return_floor: -0.21
-  max_intraday_abs_return: 0.20
-  unresolved_retry_days: 7
-  max_workers: 2
-  max_attempts: 2
-  request_interval_seconds: 0.35
-  sina_adjusted_concurrency: 15
-  sina_adjusted_min_proxies: 5
   risk_lookback_days: 504
   valid_coverage_warning: 0.90
   valid_coverage_severe: 0.80
@@ -48,7 +39,7 @@ factor_cov:
     floor_ratio: 0.01
 
 specific_risk:
-  volatility_half_life: 84
+  volatility_half_life: 21
   nw_lags: 5
   nw_half_life: 252
   bayesian_shrinkage: 0.25
